@@ -39,6 +39,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.v1.worker.workspace import WorkspaceManager, current_workspace_manager
 
 BLOCK = 4096  # elements per streaming step, a multiple of 256
 MAX_SPLITS = 32
@@ -283,13 +284,24 @@ _SYNC: dict[torch.device, torch.Tensor] = {}
 
 def buffers(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Tensor]:
     """Per-row workspace for at least rows rows."""
+    try:
+        manager = current_workspace_manager()
+    except AssertionError:
+        manager = None
+    if manager is not None:
+        return allocate(device, rows, vocab, manager)
     key = (device, vocab)
     if key not in _BUFFERS or _BUFFERS[key]["state"].numel() < rows:
         _BUFFERS[key] = allocate(device, rows, vocab)
     return _BUFFERS[key]
 
 
-def allocate(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Tensor]:
+def allocate(
+    device: torch.device,
+    rows: int,
+    vocab: int,
+    manager: WorkspaceManager | None = None,
+) -> dict[str, torch.Tensor]:
     """Level 1 and 2 maxima, (max, sum of exp) per split and per row, row states, kept
     keys, histograms, per-row gather scratch, windows, gather counts and masses, spans
     (top, floor, scale, flag) with the count and mass above (and mass below) them, the
@@ -297,27 +309,35 @@ def allocate(device: torch.device, rows: int, vocab: int) -> dict[str, torch.Ten
     the histogram path, and the grid barrier (barrier count, exit
     count, histogram rows per round from 2, rows to cut per round from 8), which is
     zeroed once and reset by each call."""
-    empty = functools.partial(torch.empty, device=device)
     if device not in _SYNC:
         _SYNC[device] = torch.zeros(16, dtype=torch.int32, device=device)
-    return dict(
-        level1=empty(rows * triton.cdiv(vocab, 16), dtype=torch.float32),
-        level2=empty(rows * triton.cdiv(vocab, 256), dtype=torch.float32),
-        stats=empty(rows * MAX_SPLITS * 2, dtype=torch.float64),
-        row_stats=empty(rows * 2, dtype=torch.float64),
-        state=empty(rows, dtype=torch.int32),
-        kept=empty(rows * KEPT, dtype=torch.int64),
-        hist=empty(rows * BINS, dtype=torch.int32),
-        scratch=empty(rows * WINDOW, dtype=torch.int32),
-        window=empty(rows * 4, dtype=torch.int32),
-        found=empty(rows, dtype=torch.int32),
-        more=empty(rows * 2, dtype=torch.float64),
-        span=empty(rows * 4, dtype=torch.float32),
-        above=empty(rows * 4, dtype=torch.float64),
-        tail=empty(rows * 2, dtype=torch.float32),
-        queue=empty(rows, dtype=torch.int32),
-        sync=_SYNC[device],
+    layouts = dict(
+        level1=((rows * triton.cdiv(vocab, 16),), torch.float32),
+        level2=((rows * triton.cdiv(vocab, 256),), torch.float32),
+        stats=((rows * MAX_SPLITS * 2,), torch.float64),
+        row_stats=((rows * 2,), torch.float64),
+        state=((rows,), torch.int32),
+        kept=((rows * KEPT,), torch.int64),
+        hist=((rows * BINS,), torch.int32),
+        scratch=((rows * WINDOW,), torch.int32),
+        window=((rows * 4,), torch.int32),
+        found=((rows,), torch.int32),
+        more=((rows * 2,), torch.float64),
+        span=((rows * 4,), torch.float32),
+        above=((rows * 4,), torch.float64),
+        tail=((rows * 2,), torch.float32),
+        queue=((rows,), torch.int32),
     )
+    if manager is None:
+        result = {
+            name: torch.empty(shape, dtype=dtype, device=device)
+            for name, (shape, dtype) in layouts.items()
+        }
+    else:
+        result = dict(zip(layouts, manager.get_simultaneous(*layouts.values())))
+    # The 64-byte barrier must retain zeroes between calls, unlike shared scratch.
+    result["sync"] = _SYNC[device]
+    return result
 
 
 def split_chunk(vocab: int, splits: int) -> int:

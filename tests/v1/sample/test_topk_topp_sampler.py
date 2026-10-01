@@ -1051,6 +1051,45 @@ class TestTritonTopkTopp:
         tt.apply_top_k_top_p_triton(logits, k, None)
         assert torch.accelerator.memory_allocated() == reserved
 
+    def test_shared_workspace_survives_overwrite_and_graph_replay(self):
+        """Other kernels may overwrite shared scratch between sampler replays."""
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+        from vllm.v1.worker.workspace import (
+            current_workspace_manager,
+            init_workspace_manager,
+            reset_workspace_manager,
+        )
+
+        batch, vocab = 8, 65536
+        source = torch.randn(batch, vocab, generator=self.generator)
+        k = torch.full((batch,), 3000, dtype=torch.int32)
+        p = torch.full((batch,), 0.9)
+        actual = source.clone()
+        tt.reset_buffer_cache()
+        init_workspace_manager(source.device)
+        manager = current_workspace_manager()
+        try:
+            tt.reserve_workspace(source.device, batch, vocab)
+            manager.lock()
+            shared = manager.get_simultaneous(((1,), torch.uint8))[0]
+            scratch = tt.buffers(source.device, batch, vocab)
+            assert scratch["level1"].untyped_storage().data_ptr() == shared.data_ptr()
+            tt.apply_top_k_top_p_triton(actual, k, p)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                tt.apply_top_k_top_p_triton(actual, k, p)
+            reserved = torch.accelerator.memory_allocated()
+            for _ in range(3):
+                for name, tensor in tt.buffers(source.device, batch, vocab).items():
+                    if name != "sync":
+                        tensor.fill_(123)
+                actual.copy_(source)
+                graph.replay()
+                _assert_exact_filter(source, actual, k, p)
+            assert torch.accelerator.memory_allocated() == reserved
+        finally:
+            reset_workspace_manager()
+
     def test_rows_above_the_cap_share_the_workspace(
         self, monkeypatch: pytest.MonkeyPatch
     ):

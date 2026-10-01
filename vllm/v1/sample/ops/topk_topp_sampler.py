@@ -31,18 +31,14 @@ def register_top_k_top_p_warmups() -> None:
 def maybe_reserve_topk_topp_workspace(
     vllm_config: "VllmConfig", device: torch.device, vocab_size: int
 ) -> None:
-    """Spec-decode verification filters 1 + K rows per request, more than the dummy
-    sampler run does, so allocate the Triton filter's workspace for them while
-    memory profiling counts it."""
+    """Reserve shared filter scratch before workspace locking and KV sizing."""
     if not HAS_TRITON:
         return
     if not topk_topp_triton.is_supported(vocab_size):
         return
     spec = vllm_config.speculative_config
-    if spec is None:
-        return
     scheduler = vllm_config.scheduler_config
-    rows_per_req = 1 + spec.num_speculative_tokens
+    rows_per_req = 1 + (spec.num_speculative_tokens if spec is not None else 0)
     rows = min(scheduler.max_num_batched_tokens, scheduler.max_num_seqs * rows_per_req)
     topk_topp_triton.reserve_workspace(device, rows, vocab_size)
 
