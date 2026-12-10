@@ -177,7 +177,7 @@ requires_replayssm_gpu = pytest.mark.skipif(
 
 @requires_replayssm_gpu
 @pytest.mark.parametrize("n", [1, 7, 256])
-@pytest.mark.parametrize("heads", [8, 16], ids=["tp8", "tp4"])
+@pytest.mark.parametrize("heads", [8, 16, 64], ids=["tp8", "tp4", "tp1"])
 @pytest.mark.parametrize("t", [6, 9])
 def test_kda_replayssm_matches_per_token_state(t, heads, n):
     g = torch.Generator(device="cuda").manual_seed(1000 * t + heads + n)
@@ -209,10 +209,11 @@ def test_kda_replayssm_matches_per_token_state(t, heads, n):
 
 
 @requires_replayssm_gpu
+@pytest.mark.parametrize("heads", [16, 64], ids=["tp4", "tp1"])
 @pytest.mark.parametrize("t", [6, 9])
-def test_kda_replayssm_checkpoint_matches_fp64_fold(t):
+def test_kda_replayssm_checkpoint_matches_fp64_fold(t, heads):
     g = torch.Generator(device="cuda").manual_seed(t)
-    case = _Case(4, t, 16, g)
+    case = _Case(4, t, heads, g)
     expected = case.state[case.slot.long()].double()
     for _ in range(128):
         q, acc, qsl, proj = case.draw()
@@ -225,12 +226,12 @@ def test_kda_replayssm_checkpoint_matches_fp64_fold(t):
     assert (actual - expected).norm() / expected.norm() < 1e-5
 
 
-@pytest.fixture
-def replay_layers(model_dir, dist_init):
+@pytest.fixture(params=[16, 64], ids=["tp4", "tp1"])
+def replay_layers(model_dir, dist_init, request):
     config = create_vllm_config(
         model_name=model_dir,
         dtype=torch.bfloat16,
-        hf_config_override={"linear_num_heads": 16},
+        hf_config_override={"linear_num_heads": request.param},
     )
     config.speculative_config = SpeculativeConfig(
         method="ngram", num_speculative_tokens=5

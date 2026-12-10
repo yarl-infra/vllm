@@ -71,8 +71,8 @@ def check_supported(
     min_lower_bound = math.log(torch.finfo(torch.float32).tiny) / query_len
     unsupported = {
         f"{query_len - 1} speculative tokens (needs 5 or 8)": query_len not in (6, 9),
-        f"{num_heads} local heads (needs 8 or 16: TP8 or TP4)": num_heads
-        not in (8, 16),
+        f"{num_heads} local heads (needs 8, 16 or 64: TP8, TP4 or TP1)": num_heads
+        not in (8, 16, 64),
         "head_dim other than 128 or conv width other than 4": (head_dim, conv_size)
         != (128, 4),
         f"--replayssm-buffer-len other than {WINDOW}": (
