@@ -119,6 +119,29 @@ The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt s
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
 
+### GLM-5.3-Flash KDA ReplaySSM
+
+GLM-5.3-Flash supports ReplaySSM with 5 or 8 MTP draft tokens, with or without prefix caching. It is disabled by default. This path requires BF16 model inputs and convolution state, FP32 SSM state, and a 16-token replay buffer:
+
+```bash
+VLLM_SSM_CONV_STATE_LAYOUT=SD vllm serve /path/to/GLM-5.3-Flash-BF16 \
+    --tensor-parallel-size 4 \
+    --enable-expert-parallel \
+    --limit-mm-per-prompt '{"image":0,"video":0}' \
+    --dtype bfloat16 \
+    --mamba-backend triton \
+    --mamba-cache-dtype bfloat16 \
+    --mamba-ssm-cache-dtype float32 \
+    --use-replayssm \
+    --replayssm-buffer-len 16 \
+    --enable-prefix-caching \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":5}'
+```
+
+Supported GPUs are SM90, SM100 and SM103. The KDA geometry must have head dimension 128, convolution width 4 and 8, 16 or 64 local heads (TP8, TP4 or TP1 for GLM-5.3-Flash). TP1 can be combined with data and expert parallelism. The model must use unquantized `f_b`/`g_b` projections and a gate lower bound strictly between `log(float32.tiny) / (1 + num_speculative_tokens)` and zero. LoRA, pipeline parallelism, microbatching, KV connectors, stochastic rounding and the DS convolution-state layout are not supported. The example disables image and video inputs for text-only inference.
+
+The `triton` backend setting selects this model-specific ReplaySSM path; it does not select the FlashInfer Mamba2 ReplaySSM implementation. Prefill continues to use the regular KDA prefill path. ReplaySSM reduces speculative state storage; with a fixed KV cache memory budget, the benefit appears as additional request capacity rather than a smaller reserved allocation.
+
 ## Example workloads
 
 We describe two example workloads, where APC can provide huge performance benefit:
