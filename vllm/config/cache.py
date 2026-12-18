@@ -343,6 +343,11 @@ class CacheConfig:
     parallelism is not supported. Flushes are most efficient when
     mamba_block_size is a multiple of replayssm_buffer_len, but this is not
     required."""
+    use_replayssm_spec: bool = False
+    """Use ReplaySSM for Qwen Gated DeltaNet speculative decoding with Triton.
+    Stores a checkpoint plus a circular d/k/g ring instead of a state per draft
+    token. Requires replayssm_buffer_len >= 1 + num_speculative_tokens and is
+    mutually exclusive with use_replayssm."""
     use_kda_recoverssm: bool = field(default=False, init=False)
     """Whether Kimi-K3 KDA uses RecoverSSM speculative decode."""
 

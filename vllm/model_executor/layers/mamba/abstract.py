@@ -120,7 +120,10 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     """State blocks each request reserves for draft tokens."""
     # ReplaySSM verifies the whole window off one checkpoint, so it never
     # writes the baseline's per-draft-token state slots.
-    if vllm_config.cache_config.use_replayssm:
+    if (
+        vllm_config.cache_config.use_replayssm
+        or vllm_config.cache_config.use_replayssm_spec
+    ):
         return 0
     return vllm_config.num_spec_tokens_for_verification
 

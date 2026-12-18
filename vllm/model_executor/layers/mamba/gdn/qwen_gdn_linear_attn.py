@@ -850,10 +850,8 @@ class ChunkGatedDeltaRule(CustomOp):
 
 @PluggableLayer.register("qwen_gated_delta_net_attention")
 class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
-    def get_state_shape(
-        self,
-    ) -> tuple[tuple[int, ...], ...]:
-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
+    def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
+        base_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
             self.tp_size,
             self.num_k_heads,
             self.num_v_heads,
@@ -865,14 +863,31 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             if self.cache_config.use_replayssm
             else None,
         )
+        if self.cache_config.use_replayssm_spec:
+            return MambaStateShapeCalculator.append_gated_delta_net_replayssm_spec_ring(
+                base_shape,
+                self.num_k_heads,
+                self.num_v_heads,
+                self.head_k_dim,
+                self.head_v_dim,
+                self.tp_size,
+                self.cache_config.replayssm_buffer_len,
+                self.num_spec,
+            )
+        return base_shape
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
-        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+        base_dtype = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
             self.model_config.dtype,
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
             self.cache_config.use_replayssm,
         )
+        if self.cache_config.use_replayssm_spec:
+            return MambaStateDtypeCalculator.append_gated_delta_net_replayssm_spec_ring(
+                base_dtype, self.model_config.dtype
+            )
+        return base_dtype
 
     def __init__(
         self,
@@ -908,6 +923,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.gqa_interleaved_layout = gqa_interleaved_layout
         self.gdn_xpu_backend: str | None = None
         self.qkvz_layout = "interleaved" if gqa_interleaved_layout else "flat"
+        self.use_replayssm_spec = self.cache_config.use_replayssm_spec
+        self.replayssm_buffer_len = self.cache_config.replayssm_buffer_len
+        self.max_spec_len = 1 + self.num_spec
         if current_platform.is_xpu():
             requested, gdn_xpu_backend = _resolve_gdn_prefill_backend(vllm_config)
             _log_gdn_backend_decision(vllm_config, requested, gdn_xpu_backend)
@@ -1107,13 +1125,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # enabled, the GDN page adds the d/k/g rings and the int32 ring trackers
         # (ring_start, num_committed), and the non-spec decode branch decodes
         # through fused_recurrent_gated_delta_rule_replayssm.
+        if self.use_replayssm_spec and (
+            self.beta_scale != 1.0 or self.gqa_interleaved_layout
+        ):
+            raise ValueError(
+                "GDN speculative ReplaySSM requires flat Q/K/V and unscaled beta"
+            )
         self.use_replayssm = self.cache_config.use_replayssm
         if self.use_replayssm and (
             reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
         ):
             raise ValueError(f"GDN ReplaySSM {reason}")
         self.replayssm_buffer_len = (
-            self.cache_config.replayssm_buffer_len if self.use_replayssm else None
+            self.cache_config.replayssm_buffer_len
+            if (self.use_replayssm or self.use_replayssm_spec)
+            else None
         )
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
@@ -2348,7 +2374,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ],
                 num_accepted_tokens=num_accepted_tokens,
                 query_start_loc=spec_query_start_loc,
-                max_query_len=spec_state_indices_tensor.size(-1),
+                max_query_len=(
+                    self.max_spec_len
+                    if self.use_replayssm_spec
+                    else spec_state_indices_tensor.size(-1)
+                ),
                 validate_data=False,
             )
 
@@ -2435,7 +2465,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 conv_weights,
                 self.conv1d.bias,
                 self.activation,
-                conv_state_indices=non_spec_state_indices_tensor[  # type: ignore[index]
+                conv_state_indices=non_spec_state_indices_tensor[
                     : attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
                 ],
                 validate_data=True,
@@ -2443,7 +2473,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
+        if spec_sequence_masks is not None and self.use_replayssm_spec:
+            query_spec, key_spec, value_spec = None, None, None
+        else:
+            query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
 
         # Split mixed non-spec-decode+prefill to process independently
         split_non_spec = (
@@ -2559,7 +2592,50 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2. Recurrent attention
 
         # 2.1: Process the multi-query part
-        if spec_sequence_masks is not None:
+        if spec_sequence_masks is not None and self.use_replayssm_spec:
+            from vllm.third_party.flash_linear_attention.ops.gdn_replayssm_spec_decode import (  # noqa: E501
+                gdn_replayssm_spec_decode,
+            )
+
+            assert mixed_qkv_spec is not None
+            assert a_spec is not None
+            assert b_spec is not None
+            assert spec_query_start_loc is not None
+            assert spec_state_indices_tensor is not None
+            num_spec_decodes = attn_metadata.num_spec_decodes
+            d_cache, k_cache, g_cache = self_kv_cache[2:5]
+            cs_out = torch.empty(
+                mixed_qkv_spec.shape[0],
+                self.num_v_heads // self.tp_size,
+                self.head_v_dim,
+                dtype=mixed_qkv_spec.dtype,
+                device=mixed_qkv_spec.device,
+            )
+            gdn_replayssm_spec_decode(
+                mixed_qkv=mixed_qkv_spec,
+                a=a_spec,
+                b=b_spec,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                checkpoint_state=ssm_state,
+                d_cache=d_cache,
+                k_cache=k_cache,
+                g_cache=g_cache,
+                out=cs_out,
+                query_start_loc=spec_query_start_loc[: num_spec_decodes + 1],
+                ssm_state_indices=spec_state_indices_tensor[:num_spec_decodes, 0],
+                write_pos=attn_metadata.spec_write_pos_d,
+                cache_base=attn_metadata.spec_cache_base_d,
+                is_flush=attn_metadata.spec_is_flush_d,
+                max_cache_len=self.replayssm_buffer_len + self.max_spec_len,
+                max_spec_len=self.max_spec_len,
+                scale=self.head_k_dim**-0.5,
+                use_qk_l2norm_in_kernel=True,
+                launch_mode="unified",
+            )
+            core_attn_out_spec = cs_out.unsqueeze(0)
+            last_recurrent_state = None
+        elif spec_sequence_masks is not None:
             core_attn_out_spec, last_recurrent_state = (
                 fused_sigmoid_gating_delta_rule_update(
                     A_log=self.A_log,
@@ -2571,7 +2647,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     v=value_spec,
                     initial_state=ssm_state,
                     inplace_final_state=True,
-                    cu_seqlens=spec_query_start_loc[  # type: ignore[index]
+                    cu_seqlens=spec_query_start_loc[
                         : attn_metadata.num_spec_decodes
                         + 1  # type: ignore[attr-defined]
                     ],
@@ -2618,7 +2694,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     v=value_decode,
                     initial_state=ssm_state,
                     inplace_final_state=True,
-                    cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
+                    cu_seqlens=non_spec_query_start_loc[
                         : attn_metadata.num_decodes + 1
                     ],
                     ssm_state_indices=non_spec_state_indices_tensor,
@@ -2766,7 +2842,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     v=value_non_spec,
                     initial_state=ssm_state,
                     inplace_final_state=True,
-                    cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
+                    cu_seqlens=non_spec_query_start_loc[
                         : attn_metadata.num_decodes
                         + 1  # type: ignore[attr-defined]
                     ],
@@ -3049,7 +3125,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 conv_weights,
                 self.conv1d.bias,
                 self.activation,
-                conv_state_indices=non_spec_state_indices_tensor[  # type: ignore[index]
+                conv_state_indices=non_spec_state_indices_tensor[
                     : attn_metadata.num_actual_tokens
                 ],
                 validate_data=True,
@@ -3084,6 +3160,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         attn_metadata: GDNAttentionMetadata,
     ):
         """Decode-only batch: conv1d + recurrence + gated RMSNorm in one kernel."""
+        assert attn_metadata.non_spec_query_start_loc is not None
         num_tokens = attn_metadata.num_actual_tokens
         conv_state = (
             self.kv_cache[0]
@@ -3114,9 +3191,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             quant_dtype=None,
             qkvz_layout=self.qkvz_layout,
             # Empty query segments mark padded CUDA-graph rows; the kernel skips them.
-            query_start_loc=attn_metadata.non_spec_query_start_loc[  # type: ignore[index]
-                : num_tokens + 1
-            ],
+            query_start_loc=attn_metadata.non_spec_query_start_loc[: num_tokens + 1],
             out=normed_out[:num_tokens],
         )
 
@@ -3313,6 +3388,110 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             **pdl_kwargs,
         )
 
+    def _can_use_replayssm_spec_fused_norm(
+        self, attn_metadata: GDNAttentionMetadata
+    ) -> bool:
+        """Select direct-output ReplaySSM for decode-only batches."""
+        return (
+            self.use_replayssm_spec
+            and attn_metadata.spec_sequence_masks is not None
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_decodes == 0
+            and attn_metadata.num_spec_decodes > 0
+            and attn_metadata.spec_state_indices_tensor is not None
+            and attn_metadata.spec_query_start_loc is not None
+            and attn_metadata.num_accepted_tokens is not None
+            and attn_metadata.spec_write_pos_d is not None
+            and attn_metadata.spec_cache_base_d is not None
+            and attn_metadata.spec_is_flush_d is not None
+        )
+
+    def _forward_core_decode_replayssm_fused_norm(
+        self,
+        mixed_qkv: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        output_gate: torch.Tensor,
+        core_attn_out: torch.Tensor,
+        attn_metadata: GDNAttentionMetadata,
+    ) -> None:
+        """Write ReplaySSM outputs into the final buffer and normalize in place."""
+        from vllm.third_party.flash_linear_attention.ops.gdn_replayssm_spec_decode import (  # noqa: E501
+            gdn_replayssm_spec_decode,
+        )
+
+        state_indices = attn_metadata.spec_state_indices_tensor
+        query_start_loc = attn_metadata.spec_query_start_loc
+        num_accepted_tokens = attn_metadata.num_accepted_tokens
+        write_pos = attn_metadata.spec_write_pos_d
+        cache_base = attn_metadata.spec_cache_base_d
+        is_flush = attn_metadata.spec_is_flush_d
+        assert state_indices is not None
+        assert query_start_loc is not None
+        assert num_accepted_tokens is not None
+        assert write_pos is not None
+        assert cache_base is not None
+        assert is_flush is not None
+
+        num_requests = attn_metadata.num_spec_decodes
+        num_actual_tokens = attn_metadata.num_actual_tokens
+        # Compact these split views before the recurrent kernel.  Although the
+        # kernel supports arbitrary row strides, the packed source row also
+        # contains the other gate; reading it strided costs substantially more
+        # than the two compact copies at serving batch sizes.
+        b = b[:num_actual_tokens].contiguous()
+        a = a[:num_actual_tokens].contiguous()
+        conv_state = (
+            self.kv_cache[0]
+            if is_conv_state_dim_first()
+            else self.kv_cache[0].transpose(-1, -2)
+        )
+        conv_weights = self.conv1d.weight.view(
+            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+        )
+        mixed_qkv = causal_conv1d_update(
+            mixed_qkv[:num_actual_tokens],
+            conv_state,
+            conv_weights,
+            self.conv1d.bias,
+            self.activation,
+            conv_state_indices=state_indices[:num_requests, 0],
+            num_accepted_tokens=num_accepted_tokens[:num_requests],
+            query_start_loc=query_start_loc[: num_requests + 1],
+            max_query_len=self.max_spec_len,
+            validate_data=False,
+        )
+
+        d_cache, k_cache, g_cache = self.kv_cache[2:5]
+        out = core_attn_out[:num_actual_tokens]
+        gdn_replayssm_spec_decode(
+            mixed_qkv=mixed_qkv,
+            a=a,
+            b=b,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            checkpoint_state=self.kv_cache[1],
+            d_cache=d_cache,
+            k_cache=k_cache,
+            g_cache=g_cache,
+            out=out,
+            query_start_loc=query_start_loc[: num_requests + 1],
+            ssm_state_indices=state_indices[:num_requests, 0],
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            max_cache_len=self.replayssm_buffer_len + self.max_spec_len,
+            max_spec_len=self.max_spec_len,
+            scale=self.head_k_dim**-0.5,
+            use_qk_l2norm_in_kernel=True,
+            launch_mode="unified",
+        )
+        self._rms_norm_gated_cuda(
+            out,
+            output_gate[:num_actual_tokens],
+            out,
+        )
+
     def _forward_core_fused_norm_packed(
         self,
         mixed_qkvz: torch.Tensor,
@@ -3351,7 +3530,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> bool:
         state_indices = attn_metadata.spec_state_indices_tensor
         return (
-            self.beta_scale == 1.0
+            not self.use_replayssm_spec
+            and self.beta_scale == 1.0
             and attn_metadata.spec_sequence_masks is not None
             and attn_metadata.num_decodes == 0
             and attn_metadata.num_spec_decodes > 0
@@ -3409,6 +3589,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             return
 
         assert isinstance(attn_metadata, GDNAttentionMetadata)
+        if self._can_use_replayssm_spec_fused_norm(attn_metadata):
+            self._forward_core_decode_replayssm_fused_norm(
+                mixed_qkv, b, a, output_gate, core_attn_out, attn_metadata
+            )
+            return
         # No zero fill in either branch: the kernels write every actual row,
         # and padding rows only feed row-wise ops (same as forward_cuda).
         if (

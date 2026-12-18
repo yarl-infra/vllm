@@ -182,6 +182,8 @@ def install_builder(builder: KimiK3KDAMetadataBuilder, pending: torch.Tensor) ->
         num_accepted_tokens=None,
         num_decode_draft_tokens_cpu=None,
         fast_build=False,
+        replayssm_reset_ring_cpu=None,
+        replayssm_boundary_reset=None,
     ):
         metadata = base_build(
             common_prefix_len,
@@ -189,6 +191,8 @@ def install_builder(builder: KimiK3KDAMetadataBuilder, pending: torch.Tensor) ->
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             fast_build=fast_build,
+            replayssm_reset_ring_cpu=replayssm_reset_ring_cpu,
+            replayssm_boundary_reset=replayssm_boundary_reset,
         )
         deferred = None
         commit = metadata.recoverssm_commit

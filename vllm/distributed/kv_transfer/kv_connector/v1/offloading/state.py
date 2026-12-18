@@ -202,6 +202,7 @@ class SchedulerOffloadConfig(NamedTuple):
         cache_hit_alignment = kv_cache_config.cache_hit_alignment_tokens
         supports_partial_tail = (
             spec.blocks_per_chunk == 1
+            and not vllm_config.cache_config.use_replayssm_spec
             and alignment_tokens is not None
             and cache_hit_alignment is not None
             and cache_hit_alignment < alignment_tokens

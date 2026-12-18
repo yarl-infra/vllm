@@ -47,6 +47,8 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
     mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None
+    replayssm_reset_ring_cpu: torch.Tensor | None = None
+    replayssm_boundary_reset: torch.Tensor | None = None
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
@@ -73,7 +75,7 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             ),
         ):
             return {}
-        return {
+        result = {
             "num_accepted_tokens": None
             if self.num_accepted_tokens is None
             else self.num_accepted_tokens[:num_reqs],
@@ -81,6 +83,15 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             if self.num_decode_draft_tokens_cpu is None
             else self.num_decode_draft_tokens_cpu[:num_reqs],
         }
+        if (
+            isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder)
+            and self.replayssm_reset_ring_cpu is not None
+        ):
+            result["replayssm_reset_ring_cpu"] = self.replayssm_reset_ring_cpu[
+                :num_reqs
+            ]
+            result["replayssm_boundary_reset"] = self.replayssm_boundary_reset
+        return result
 
 
 class MambaHybridModelState(DefaultModelState):
@@ -110,13 +121,21 @@ class MambaHybridModelState(DefaultModelState):
             if self.prefix_caching and self.num_speculative_tokens > 0
             else None
         )
+        self._use_replayssm_spec = self.cache_config.use_replayssm_spec
+        if self._use_replayssm_spec:
+            self._replayssm_needs_reset = np.zeros(self.max_num_reqs, dtype=np.bool_)
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
         if self._use_replayssm_trackers:
             self._is_prefilling_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.bool, device=self.device
             )
         self.recoverssm = (
-            RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
+            RecoverSSMState()
+            if (
+                self.cache_config.use_kda_recoverssm
+                or (self._use_replayssm_spec and self.prefix_caching)
+            )
+            else None
         )
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
@@ -136,6 +155,8 @@ class MambaHybridModelState(DefaultModelState):
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
+        if self._use_replayssm_spec:
+            self._replayssm_needs_reset[req_index] = True
         if self.prefix_caching:
             # Seed the running state block from the resumed/prefilled position.
             # The column is in mamba blocks. cache_config.block_size is the
@@ -319,6 +340,37 @@ class MambaHybridModelState(DefaultModelState):
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
+        replayssm_reset_ring_cpu = None
+        replayssm_boundary_reset = None
+        if self._use_replayssm_spec and not for_capture:
+            # Consume each request's admission reset exactly once, on its first
+            # post-prefill step.  Keep padded rows at zero.  In particular, do
+            # not derive this from context <= prefill_len: that relation is true
+            # for two consecutive steps on one async-spec path and would discard
+            # the first accepted token from ReplaySSM's private ring.
+            actual_num_reqs = input_batch.num_reqs
+            reset_ring_np = np.zeros(num_reqs, dtype=np.int8)
+            request_indices = input_batch.idx_mapping_np
+            # Use the same classification as the GDN builder. A one-token
+            # prompt tail promoted to decode already consumes the ring; waiting
+            # for the scheduler's raw prefill flag to clear would both reuse a
+            # stale ring here and reset it again on the next decode step.
+            decode_mask = ~is_prefilling_np
+            reset_ring_np[:actual_num_reqs] = (
+                self._replayssm_needs_reset[request_indices] & decode_mask
+            )
+            self._replayssm_needs_reset[request_indices[decode_mask]] = False
+            replayssm_reset_ring_cpu = torch.from_numpy(reset_ring_np)
+            if self.prefix_caching:
+                # preprocess_state has just advanced the running page.  Unlike
+                # comparing scheduled/context page numbers, this predicate is
+                # true on exactly the one step that performed the align copy.
+                src_col = self._mamba_src_col_gpu[input_batch.idx_mapping]
+                dst_col = self._mamba_state_idx_gpu[input_batch.idx_mapping]
+                replayssm_boundary_reset = ((src_col >= 0) & (src_col != dst_col)).to(
+                    torch.int8
+                )
+
         if self.prefix_caching:
             ctx = self._mamba_ctx
             assert ctx is not None
@@ -349,6 +401,8 @@ class MambaHybridModelState(DefaultModelState):
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
+            replayssm_reset_ring_cpu=replayssm_reset_ring_cpu,
+            replayssm_boundary_reset=replayssm_boundary_reset,
         )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,

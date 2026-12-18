@@ -148,7 +148,10 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         num_accepted_tokens: torch.Tensor | None = None,
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
+        replayssm_reset_ring_cpu: torch.Tensor | None = None,
+        replayssm_boundary_reset: torch.Tensor | None = None,
     ) -> GDNAttentionMetadata:
+        assert replayssm_reset_ring_cpu is None and replayssm_boundary_reset is None
         attn_metadata = super().build(
             common_prefix_len,
             common_attn_metadata,

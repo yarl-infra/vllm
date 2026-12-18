@@ -122,6 +122,7 @@ def _build_layer(
 ):
     layer = types.SimpleNamespace(
         beta_scale=1.0,
+        use_replayssm_spec=False,
         prefix=PREFIX,
         enable_packed_recurrent_decode=False,
         use_replayssm=False,
@@ -151,6 +152,7 @@ def _build_layer(
         "_forward_core_decode_spec_post_conv_fused_norm",
         "_forward_core_decode_spec_fused_norm",
         "_can_use_fused_gdn_mtp_decode",
+        "_can_use_replayssm_spec_fused_norm",
         "_rms_norm_gated_cuda",
         "_forward_core_fused_norm",
         "_forward_core_fused_norm_packed",
@@ -183,6 +185,7 @@ def test_fused_mtp_head_ratio_guard(num_v_heads: int, expected: bool) -> None:
 
     layer = types.SimpleNamespace(
         beta_scale=1.0,
+        use_replayssm_spec=False,
         num_k_heads=2,
         num_v_heads=num_v_heads,
         kv_cache=(None, torch.empty(1, dtype=torch.float32, device="cuda")),

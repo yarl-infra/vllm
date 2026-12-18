@@ -843,3 +843,53 @@ def test_flashinfer_kda_prefill_warmup_keys():
         Key(-5.0, torch.bfloat16, False, False),
         Key(-5.0, torch.bfloat16, False, True),
     ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_spec_replayssm_draftless_rows_and_recycled_slots():
+    """Draft-less decode must use its ring; a new request must reset that ring."""
+    device = torch.device("cuda")
+    config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B", block_size=16)
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=3
+    )
+    config.cache_config.use_replayssm_spec = True
+    config.cache_config.enable_prefix_caching = False
+    config.cache_config.num_gpu_blocks = 8
+    builder = GDNAttentionMetadataBuilder(
+        MambaSpec(block_size=16, shapes=((16, 64),), dtypes=(torch.float16,)),
+        ["layer.0"],
+        config,
+        device,
+    )
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[65, 68, 8, 0], query_lens=[1, 4, 8, 0]),
+        16,
+        device,
+    )
+    common.is_prefilling = torch.tensor([False, False, True, False])
+    common.block_table_tensor = torch.tensor(
+        [[3], [1], [6], [0]], device=device, dtype=torch.int32
+    )
+    accepted = torch.tensor([1, 2, 1, 0], device=device, dtype=torch.int32)
+    drafts = torch.tensor([-1, 3, -1, -1], dtype=torch.int32)
+    reset = torch.tensor([1, 1, 0, 0], dtype=torch.int8)
+    metadata = builder.build(
+        0, common, accepted, drafts, replayssm_reset_ring_cpu=reset
+    )
+    assert metadata.num_spec_decodes == 2
+    assert metadata.num_prefills == 1
+    assert metadata.spec_query_start_loc is not None
+    assert metadata.spec_state_indices_tensor is not None
+    assert metadata.spec_query_start_loc[:3].tolist() == [0, 1, 5]
+    assert metadata.spec_state_indices_tensor[:2, 0].tolist() == [3, 1]
+    cursor = metadata.spec_write_pos_d
+    assert cursor is not None
+    assert cursor[[3, 1]].tolist() == [0, 0]
+    cursor[3], cursor[1] = 5, 7
+    reset.zero_()
+    builder.build(0, common, accepted, drafts, replayssm_reset_ring_cpu=reset)
+    assert cursor[[3, 1]].tolist() == [6, 9]
+    reset[0] = 1
+    builder.build(0, common, accepted, drafts, replayssm_reset_ring_cpu=reset)
+    assert cursor[[3, 1]].tolist() == [0, 11]

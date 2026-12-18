@@ -139,6 +139,7 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
     ctx.is_initialized = True
 
     state = object.__new__(MambaHybridModelState)
+    state._use_replayssm_spec = False
     state.vllm_config = config
     state.num_speculative_tokens = config.num_spec_tokens_for_verification
     state.prefix_caching = True
@@ -267,6 +268,7 @@ def test_mrv2_graph_inputs_keep_state_staging_for_replayssm() -> None:
 
 def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> None:
     state = object.__new__(MambaHybridModelState)
+    state._use_replayssm_spec = False
     state.num_speculative_tokens = 0
     state.model_config = SimpleNamespace(max_model_len=8192)
     state.prefix_caching = False
@@ -313,6 +315,7 @@ def test_add_request_seeds_state_idx_in_mamba_blocks() -> None:
     """A drafter group can lower cache_config.block_size below the mamba
     block size; the seeded column must still be in mamba blocks."""
     state = object.__new__(MambaHybridModelState)
+    state._use_replayssm_spec = False
     state.cache_config = SimpleNamespace(block_size=16, mamba_block_size=880)
     state.prefix_caching = True
     state.mm_prefix_ranges = None
@@ -336,6 +339,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
     """
     k = 3
     state = object.__new__(MambaHybridModelState)
+    state._use_replayssm_spec = False
     state.num_speculative_tokens = k
     state.model_config = SimpleNamespace(max_model_len=8192)
     state.prefix_caching = False
@@ -403,6 +407,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
 
 def _mamba_hybrid_state(num_speculative_tokens: int) -> MambaHybridModelState:
     state = object.__new__(MambaHybridModelState)
+    state._use_replayssm_spec = False
     state.num_speculative_tokens = num_speculative_tokens
     state.model_config = SimpleNamespace(max_model_len=8192)
     state.prefix_caching = False
@@ -920,6 +925,7 @@ def test_postprocess_state_scalar_with_int32_mapping(
     num_sampled: int, expected_value: int
 ) -> None:
     state = object.__new__(MambaHybridModelState)
+    state._use_replayssm_spec = False
     state.num_accepted_tokens_gpu = torch.full(
         (4,), 9, dtype=torch.int32, device=GPU_DEVICE
     )
@@ -940,6 +946,7 @@ def test_postprocess_state_scalar_with_int32_mapping(
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 def test_flashinfer_replayssm_prefix_uses_original_accepted_counts() -> None:
     state = object.__new__(MambaHybridModelState)
+    state._use_replayssm_spec = False
     state.prefix_caching = True
     state._use_replayssm_trackers = True
     state.recoverssm = None
@@ -1000,7 +1007,10 @@ def test_recoverssm_commits_accepted_window_after_v2_sampling() -> None:
         num_accepted_tokens=num_accepted_tokens,
     )
 
-    metadata.commit_recoverssm_state.assert_called_once_with(num_sampled)
+    metadata.commit_recoverssm_state.assert_called_once()
+    torch.testing.assert_close(
+        metadata.commit_recoverssm_state.call_args.args[0], num_sampled
+    )
 
 
 @pytest.mark.skipif(not HAS_GPU, reason="Requires CUDA or XPU")
@@ -1012,6 +1022,7 @@ def test_recoverssm_align_tracks_mixed_batch_state_and_neutralizes_copy_bias(
     computed: int, sampled: int, expected_column: int
 ) -> None:
     state = object.__new__(MambaHybridModelState)
+    state._use_replayssm_spec = False
     state.prefix_caching = True
     state._use_replayssm_trackers = False
     state._mamba_ctx = None

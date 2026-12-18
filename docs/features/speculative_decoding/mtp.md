@@ -83,3 +83,28 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
   per lm_head weight, e.g. 0.6 or 0.35 GiB for a 248k x 2560 head; it is
   counted in the model weights, so with `--kv-cache-memory-bytes` leave room
   for it.
+
+## Qwen3.8 speculative ReplaySSM (YARL)
+
+For Qwen3.8 (`Qwen4Exp`) on CUDA, `--use-replayssm-spec` verifies MTP windows
+against a checkpoint plus a circular delta-rule history. It replaces the
+per-draft-token recurrent-state pages; it does not change the MTP drafter.
+
+```bash
+vllm serve /path/to/qwen38 \
+    --mamba-backend triton \
+    --use-replayssm-spec --replayssm-buffer-len 16 \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+```
+
+This flag is separate from `--use-replayssm` and cannot be combined with it.
+The buffer length must be at least `1 + num_speculative_tokens`. Prefix caching
+uses complete Mamba block boundaries; an explicit `prefix_match_unit`, pipeline
+parallelism, and stochastic rounding of the recurrent state are unsupported.
+For KV transfer, only the native `OffloadingConnector` with prefix caching is
+supported; partial-tail offload is disabled for this state layout.
+
+This implementation is adapted from
+[YARL commit 98bf7a9](https://github.com/yarl-infra/vllm/commit/98bf7a9ba43b7fcacb99c1f31a9158459e9b0482)
+to Model Runner V2. Existing GLM/KDA ReplaySSM and upstream Mamba2 paths retain
+their own controls.
