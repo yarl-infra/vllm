@@ -361,6 +361,11 @@ class EngineCoreOutput(
 
     aux_objects: list[tuple[str, int, int]] | None = None
 
+    # Sampled-token logprob per new token for requests with
+    # ``sampled_logprobs_only``; replaces packed logprobs for them. Appended
+    # last so `array_like` positional serialization stays compatible.
+    new_sampled_logprobs: list[float] | None = None
+
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None

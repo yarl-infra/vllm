@@ -48,6 +48,9 @@ pub struct GenerateSamplingParams {
     /// Decode token IDs to replay instead of sampling, gated by
     /// `--enable-trace-replay` in Python. Not supported.
     pub trace_decode_token_ids: Option<Vec<u32>>,
+    /// `SamplingParams.sampled_logprobs_only` (Python frontend feature).
+    /// Captured so validation rejects it instead of silently dropping it.
+    pub sampled_logprobs_only: Option<bool>,
     /// The supported sampling parameters, lowered to the engine.
     #[serde(flatten)]
     pub inner: SamplingParams,

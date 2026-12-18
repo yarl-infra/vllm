@@ -40,6 +40,9 @@ class LogprobsProcessor:
     prompt_token_id_logprobs: np.ndarray | None = None
     # False keeps sample logprobs without decoded token strings.
     detokenize_sample_logprobs: bool = True
+    # Sampled-token logprob per position for ``sampled_logprobs_only``
+    # requests; ``logprobs`` stays None for them.
+    sampled_logprobs: list[float] | None = None
 
     @classmethod
     def from_new_request(
@@ -57,15 +60,17 @@ class LogprobsProcessor:
             # Positions up to prompt_logprob_start are not scored.
             for _ in range(sampling_params.prompt_logprob_start or 0):
                 prompt_logprobs.append(None)
+        sampled_only = sampling_params.sampled_logprobs_only
         return cls(
             tokenizer=tokenizer,
             cumulative_logprob=(None if num_logprobs is None else 0.0),
             logprobs=(
                 None
-                if num_logprobs is None
+                if num_logprobs is None or sampled_only
                 else create_sample_logprobs(sampling_params.flat_logprobs)
             ),
             prompt_logprobs=prompt_logprobs,
+            sampled_logprobs=([] if sampled_only else None),
             num_prompt_logprobs=num_prompt_logprobs,
             num_logprobs=num_logprobs,
             detokenize_sample_logprobs=sampling_params._detokenize_logprobs,
@@ -355,7 +360,16 @@ class LogprobsProcessor:
         packed_logprobs: LogprobsLists | None = None,
         output_idx: int = 0,
     ) -> None:
-        if packed_logprobs is not None and self.num_logprobs is not None:
+        if output.new_sampled_logprobs is not None:
+            assert self.sampled_logprobs is not None
+            assert self.cumulative_logprob is not None
+            self.sampled_logprobs.extend(output.new_sampled_logprobs)
+            self.cumulative_logprob += sum(output.new_sampled_logprobs)
+        elif (
+            packed_logprobs is not None
+            and self.num_logprobs is not None
+            and self.sampled_logprobs is None
+        ):
             sample_logprobs = packed_logprobs.slice_request(output_idx)
             num_tokens = len(output.new_token_ids)
             if len(sample_logprobs.logprobs) > num_tokens:

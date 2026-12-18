@@ -4253,6 +4253,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                                 },
                             ],
                         ),
+                        new_sampled_logprobs: None,
                     },
                 ],
                 scheduler_stats: None,

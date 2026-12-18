@@ -2731,6 +2731,7 @@ class Scheduler(SchedulerInterface):
 
             stopped = False
             num_logprob_positions = None
+            new_sampled_logprobs = None
             new_sampling_mask = None
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
@@ -2825,7 +2826,12 @@ class Scheduler(SchedulerInterface):
                 and request.sampling_params.num_logprobs is not None
                 and logprobs
             ):
-                num_logprob_positions = len(new_token_ids)
+                if request.sampling_params.sampled_logprobs_only:
+                    new_sampled_logprobs = logprobs.sampled_logprobs(
+                        req_index, len(new_token_ids)
+                    )
+                else:
+                    num_logprob_positions = len(new_token_ids)
 
             finish_reason = None
             if stopped:
@@ -2880,6 +2886,7 @@ class Scheduler(SchedulerInterface):
                         request_id=req_id,
                         new_token_ids=new_token_ids,
                         finish_reason=finish_reason,
+                        new_sampled_logprobs=new_sampled_logprobs,
                         new_sampling_mask=new_sampling_mask,
                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
                         prompt_token_id_logprobs=prompt_token_id_logprobs,

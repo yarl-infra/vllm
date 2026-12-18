@@ -140,6 +140,7 @@ class EngineCoreOutput(
     error: RequestError | None = None
     watermarking: bool | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    new_sampled_logprobs: list[float] | None = None
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):

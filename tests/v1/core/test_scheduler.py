@@ -11329,3 +11329,82 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+@pytest.mark.parametrize("sampled_only", [(True, False, True), (True, True)])
+@pytest.mark.parametrize("positions", [1, 3])
+def test_sampled_logprobs_survive_mixed_packed_transport(
+    tmp_path, sampled_only, positions
+):
+    """Mixed batches retain sampled-only floats and ordinary logprob rows."""
+    from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest
+    from vllm.v1.engine.logprobs import LogprobsProcessor
+    from vllm.v1.outputs import LogprobsLists
+    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+
+    OPTConfig().save_pretrained(tmp_path)
+    scheduler = create_scheduler(model=str(tmp_path), max_model_len=128)
+    requests = []
+    processors = []
+    for i, sampled in enumerate(sampled_only):
+        params = SamplingParams(logprobs=0, sampled_logprobs_only=sampled)
+        (request,) = create_requests(
+            num_requests=1, num_tokens=8, req_ids=[str(i)], sampling_params=params
+        )
+        scheduler.add_request(request)
+        requests.append(request)
+        processors.append(
+            LogprobsProcessor.from_new_request(
+                None,
+                EngineCoreRequest(
+                    request_id=str(i),
+                    prompt_token_ids=[0] * 8,
+                    mm_features=None,
+                    sampling_params=params,
+                    pooling_params=None,
+                    arrival_time=0.0,
+                    lora_request=None,
+                    cache_salt=None,
+                    data_parallel_rank=None,
+                ),
+            )
+        )
+    count = len(requests)
+    tokens = np.arange(10, 10 + count * positions).reshape(-1, 1)
+    values = -tokens.astype(np.float32) / 4
+    scheduled = scheduler.schedule()
+    result = scheduler.update_from_output(
+        scheduled,
+        ModelRunnerOutput(
+            req_ids=[r.request_id for r in requests],
+            sampled_token_ids=tokens.reshape(count, positions).tolist(),
+            logprobs=LogprobsLists(
+                tokens,
+                values,
+                np.ones(count * positions, dtype=np.int32),
+                list(range(0, count * positions, positions)),
+            ),
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )[0]
+    result = MsgpackDecoder(EngineCoreOutputs).decode(MsgpackEncoder().encode(result))
+    assert len(result.outputs) == count
+    for i, (output, processor, sampled) in enumerate(
+        zip(result.outputs, processors, sampled_only, strict=True)
+    ):
+        processor.update_from_output(output, result.packed_logprobs, i)
+        expected = values[i * positions : (i + 1) * positions, 0].tolist()
+        assert processor.cumulative_logprob == sum(expected)
+        if sampled:
+            assert output.new_sampled_logprobs == expected
+            assert processor.sampled_logprobs == expected
+            assert processor.logprobs is None
+        else:
+            assert output.new_sampled_logprobs is None
+            assert processor.logprobs is not None
+            assert [
+                next(iter(row.values())).logprob for row in processor.logprobs
+            ] == expected
+    if all(sampled_only):
+        assert result.packed_logprobs is None

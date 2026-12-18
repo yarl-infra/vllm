@@ -23,6 +23,14 @@ pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError
         );
     }
 
+    if request.sampling_params.sampled_logprobs_only == Some(true) {
+        bail_invalid_request!(
+            param = "sampled_logprobs_only",
+            "sampled_logprobs_only is not supported by the Rust frontend yet; \
+             use the Python frontend."
+        );
+    }
+
     if request.token_ids.is_empty() {
         bail_invalid_request!(
             param = "token_ids",
@@ -192,6 +200,25 @@ mod tests {
                 "{trace_decode_token_ids}"
             );
         }
+    }
+
+    #[test]
+    fn validate_request_rejects_sampled_logprobs_only() {
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "sampling_params": {"logprobs": 0, "sampled_logprobs_only": true}
+        }))
+        .expect("parse request");
+        assert!(validate_request(&request).is_err());
+
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "sampling_params": {"sampled_logprobs_only": false}
+        }))
+        .expect("parse request");
+        assert!(validate_request(&request).is_ok());
     }
 
     #[test]
