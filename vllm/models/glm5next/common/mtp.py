@@ -380,10 +380,11 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             name = self._rewrite_spec_layer_name(spec_layer, name)
             if self.use_mega_moe and ".shared_experts." in name:
                 mlp = self.get_submodule(name.partition(".shared_experts.")[0])
-                loaded_params.add(
-                    mlp.experts.load_shared_expert_weight(name, loaded_weight)
-                )
-                continue
+                if mlp.experts.has_fused_shared_experts:
+                    loaded_params.add(
+                        mlp.experts.load_shared_expert_weight(name, loaded_weight)
+                    )
+                    continue
             # Only parse the layer index when FSE is enabled.
             if (
                 "mlp.shared_experts." in name

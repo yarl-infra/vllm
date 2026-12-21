@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import regex as re
 import torch
@@ -57,6 +57,9 @@ from vllm.model_executor.layers.mhc import (
     hc_expand,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -301,11 +304,13 @@ class Glm5NextMoE(nn.Module):
             self.is_fused_shared_expert_enabled = resolve_layer_fused_shared_expert(
                 quant_config, prefix
             ) and _fused_shared_experts_tuned(parallel_config)
-        # MegaMoE owns the shared-expert weights itself.
+        self.ct_mega_moe = self.use_mega_moe and isinstance(
+            quant_config, CompressedTensorsConfig
+        )
         if (
             config.n_shared_experts is None
             or self.is_fused_shared_expert_enabled
-            or self.use_mega_moe
+            or (self.use_mega_moe and not self.ct_mega_moe)
         ):
             self.shared_experts = None
         else:
@@ -315,7 +320,7 @@ class Glm5NextMoE(nn.Module):
                 hidden_size=config.hidden_size,
                 intermediate_size=intermediate_size,
                 hidden_act=config.hidden_act,
-                quant_config=quant_config,
+                quant_config=None if self.ct_mega_moe else quant_config,
                 is_sequence_parallel=self.is_sequence_parallel,
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
@@ -362,9 +367,7 @@ class Glm5NextMoE(nn.Module):
         quant_config: QuantizationConfig | None,
         prefix: str,
     ) -> None:
-        """DeepGEMM MegaMoE, BF16xBF16 for an unquantized checkpoint and
-        FP8xFP8 for a block-FP8 one: the kernel dispatches, runs the routed and
-        shared experts and combines across the EP group."""
+        """CT experts keep the BF16 shared MLP separate from the routed kernel."""
         from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
             MegaMoEActivation,
         )
@@ -386,10 +389,13 @@ class Glm5NextMoE(nn.Module):
                 "GLM-5.3 MegaMoE requires sigmoid routing with a correction bias."
             )
         weight_block_size = getattr(quant_config, "weight_block_size", None)
-        if quant_config is not None and weight_block_size is None:
+        if (
+            not self.ct_mega_moe
+            and quant_config is not None
+            and weight_block_size is None
+        ):
             raise NotImplementedError(
-                "GLM-5.3 MegaMoE requires a BF16 or a block-FP8 checkpoint "
-                "(quantization_config.weight_block_size)."
+                "GLM-5.3 MegaMoE requires BF16, block-FP8 or compressed-tensors MXFP8."
             )
         if self.n_physical_experts % self.ep_size != 0:
             raise ValueError(
@@ -397,8 +403,7 @@ class Glm5NextMoE(nn.Module):
                 f"by ep_size={self.ep_size}."
             )
         self.mega_renormalize = config.norm_topk_prob
-        self.experts = Glm5NextMegaMoEExperts(
-            vllm_config,
+        kwargs: dict[str, Any] = dict(
             num_experts=self.n_physical_experts,
             num_local_experts=self.n_local_physical_experts,
             experts_start_idx=self.physical_expert_start,
@@ -406,16 +411,43 @@ class Glm5NextMoE(nn.Module):
             top_k=config.num_experts_per_tok,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
-            weight_block_size=None
-            if weight_block_size is None
-            else tuple(weight_block_size),
-            num_shared_experts=config.n_shared_experts or 0,
             activation=MegaMoEActivation("swiglu", clamp=config.swiglu_limit),
             prefix=f"{prefix}.experts",
         )
 
+        if self.ct_mega_moe:
+            from vllm.model_executor.layers.fused_moe.compressed_tensors_mega_moe import (  # noqa: E501
+                CompressedTensorsMegaMoEExperts,
+                ct_expert_format,
+            )
+
+            assert isinstance(quant_config, CompressedTensorsConfig)
+            self.experts = CompressedTensorsMegaMoEExperts(
+                vllm_config,
+                weight_format=ct_expert_format(
+                    quant_config,
+                    prefix,
+                    self.n_routed_experts,
+                    "shared_experts" if config.n_shared_experts else None,
+                ),
+                **kwargs,
+            )
+        else:
+            self.experts = Glm5NextMegaMoEExperts(
+                vllm_config,
+                weight_block_size=None
+                if weight_block_size is None
+                else tuple(weight_block_size),
+                num_shared_experts=config.n_shared_experts or 0,
+                **kwargs,
+            )
+
     def finalize_mega_moe_weights(self) -> None:
-        if self.use_mega_moe and self.experts.weight_block_size is not None:
+        if (
+            self.use_mega_moe
+            and not self.ct_mega_moe
+            and self.experts.weight_block_size is not None
+        ):
             self.experts.finalize_block_fp8_weights()
 
     def forward(
@@ -436,7 +468,9 @@ class Glm5NextMoE(nn.Module):
                 scoring_func="sigmoid",
                 routed_scaling_factor=self.routed_scaling_factor,
             )
-            return self.experts(hidden_states, topk_weights, topk_ids)
+            return self.experts(
+                hidden_states, topk_weights, topk_ids, self.shared_experts
+            )
 
         num_tokens, hidden_dim = hidden_states.shape
 
@@ -1123,10 +1157,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 continue
             if self.use_mega_moe and ".shared_experts." in name:
                 mlp = self.get_submodule(name.partition(".shared_experts.")[0])
-                loaded_params.add(
-                    mlp.experts.load_shared_expert_weight(name, loaded_weight)
-                )
-                continue
+                if mlp.experts.has_fused_shared_experts:
+                    loaded_params.add(
+                        mlp.experts.load_shared_expert_weight(name, loaded_weight)
+                    )
+                    continue
             # Only parse the layer index when FSE is enabled.
             if (
                 "mlp.shared_experts." in name
