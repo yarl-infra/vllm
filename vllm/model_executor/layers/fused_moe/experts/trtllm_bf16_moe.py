@@ -94,6 +94,9 @@ class TrtLlmBf16ExpertsBase:
         self.moe_config = moe_config
         self.quant_config = quant_config
         self.gemm1_activation_params: dict[str, torch.Tensor] = {}
+        limit = quant_config.gemm1_clamp_limit
+        if limit is None:
+            limit = moe_config.swiglu_limit
         if moe_config.activation == MoEActivation.SWIGLUSTEP:
             if any(
                 value is not None
@@ -105,12 +108,15 @@ class TrtLlmBf16ExpertsBase:
                 )
             ):
                 raise ValueError("SWIGLUSTEP does not support swiglu alpha/beta")
-            limit = quant_config.gemm1_clamp_limit
             if limit is None:
-                limit = moe_config.swiglu_limit
+                limit = 7.0
+        elif moe_config.activation != MoEActivation.SILU:
+            return
+
+        if limit is not None:
             self.gemm1_activation_params["gemm1_clamp_limit"] = torch.full(
                 (self.local_num_experts,),
-                7.0 if limit is None else float(limit),
+                float(limit),
                 dtype=torch.float32,
                 device=moe_config.device,
             )

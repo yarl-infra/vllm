@@ -27,6 +27,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import (
     TrtLlmBf16ExpertsModular,
+    TrtLlmBf16ExpertsMonolithic,
 )
 from vllm.model_executor.layers.fused_moe.experts.trtllm_lora_moe import (
     TrtLlmBf16LoRAExperts,
@@ -56,6 +57,31 @@ MNK_FACTORS = [
     (64, 2048, 1536),
     (64, 1024, 4096),
 ]
+
+
+@pytest.mark.parametrize("cls", [TrtLlmBf16ExpertsModular, TrtLlmBf16ExpertsMonolithic])
+@pytest.mark.parametrize(
+    "activation,limit,expected",
+    [
+        (MoEActivation.SILU, None, None),
+        (MoEActivation.SILU, 10.0, 10.0),
+        (MoEActivation.SWIGLUSTEP, None, 7.0),
+        (MoEActivation.SWIGLUSTEP, 10.0, 10.0),
+    ],
+)
+def test_trtllm_bf16_swiglu_clamp(cls, activation, limit, expected):
+    config = make_dummy_moe_config(
+        num_experts=128, num_local_experts=16, activation=activation
+    )
+    config.swiglu_limit = limit
+    experts = cls(config, FUSED_MOE_UNQUANTIZED_CONFIG)
+    clamp = experts.gemm1_activation_params.get("gemm1_clamp_limit")
+    if expected is None:
+        assert clamp is None
+    else:
+        torch.testing.assert_close(
+            clamp, torch.full((16,), expected, device=config.device)
+        )
 
 
 @pytest.mark.parametrize("m,n,k", MNK_FACTORS)
