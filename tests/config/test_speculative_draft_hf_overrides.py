@@ -549,3 +549,28 @@ def test_mtp_draft_architecture_follows_target_model_impl(
     draft = speculative_config.draft_model_config
     assert draft.architecture == architecture
     assert draft.hf_config.n_predict == 1
+
+
+@pytest.mark.cpu_test
+def test_mtp_inherits_checkpoint_quantization_overrides(tmp_path):
+    config = AutoConfig.for_model("qwen3_next", num_nextn_predict_layers=1)
+    config.architectures = ["Qwen3NextForCausalLM"]
+    config.save_pretrained(tmp_path)
+    schema = {"quant_method": "compressed-tensors", "ignore": ["mtp"]}
+    target = ModelConfig(
+        str(tmp_path),
+        skip_tokenizer_init=True,
+        quantization="compressed-tensors",
+        hf_overrides={"quantization_config": schema},
+    )
+    spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=1,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+    )
+
+    draft = spec.draft_model_config.hf_config.quantization_config
+    assert draft == schema
+    draft["ignore"].append("draft_only")
+    assert target.hf_config.quantization_config["ignore"] == ["mtp"]

@@ -309,9 +309,16 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
         """Build the picklable transform applied before draft architecture parsing."""
         from vllm.config import SpeculativeConfig
 
+        target = spec.target_model_config
         return SpeculativeConfig.compose_draft_hf_overrides(
-            spec.target_model_config.hf_overrides,
+            target.hf_overrides,
             cls.transformers_backend_hf_overrides(spec),
+            inherit_quantization=(
+                cls.base_method == "mtp"
+                and spec.model == (target.model_weights or target.model)
+                and spec.quantization == target.quantization
+                and target.quantization is not None
+            ),
         )
 
     @classmethod
