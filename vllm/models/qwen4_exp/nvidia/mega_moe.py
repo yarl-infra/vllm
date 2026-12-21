@@ -12,6 +12,7 @@ on an aux stream next to the router.
 """
 
 from collections.abc import Iterable
+from typing import Any
 
 import torch
 from torch import nn
@@ -21,6 +22,10 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.compressed_tensors_mega_moe import (
+    CompressedTensorsMegaMoEExperts,
+    ct_expert_format,
+)
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP4,
     MEGA_MOE_MXFP8,
@@ -35,6 +40,9 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.online.base import (
@@ -147,6 +155,19 @@ def mega_moe_expert_formats(
     experts run as stored, and block-FP8 experts are requantized to MXFP8.
     """
     quant_config = vllm_config.quant_config
+    if isinstance(quant_config, CompressedTensorsConfig):
+        if getattr(quant_config, "online_quantization_config", None) is not None:
+            raise NotImplementedError(
+                "CT MegaMoE does not support online requantization"
+            )
+        fmt = ct_expert_format(
+            quant_config,
+            prefix.removesuffix(".experts"),
+            vllm_config.model_config.hf_text_config.num_experts,
+            "shared_expert",
+        )
+        return fmt.name, fmt
+
     checkpoint_format = _checkpoint_expert_format(quant_config, prefix)
     online_config = (
         quant_config
@@ -305,6 +326,18 @@ class Qwen4ExpMegaMoEExperts(DeepGemmMegaMoEExperts):
         return name
 
 
+class Qwen4ExpCTMegaMoEExperts(CompressedTensorsMegaMoEExperts):
+    def _expert_shards(
+        self, name: str, weight: torch.Tensor
+    ) -> Iterable[tuple[int, str, str, torch.Tensor]]:
+        for expert, proj, suffix, shard in super()._expert_shards(name, weight):
+            shard_id = _CHECKPOINT_SHARDS.get(proj, proj)
+            if suffix not in _SHARD_TENSORS[self.weight_format.name]:
+                raise ValueError(f"{self.prefix}: unexpected expert tensor {name!r}")
+            if self._map_global_expert_id(expert):
+                yield expert, shard_id, suffix, shard
+
+
 class Qwen4ExpMegaMoeBlock(nn.Module):
     """Qwen3Next-style MoE whose routed experts run as one MegaMoE launch.
 
@@ -385,9 +418,7 @@ class Qwen4ExpMegaMoeBlock(nn.Module):
             weight_format.name,
             checkpoint_format,
         )
-        self.experts = Qwen4ExpMegaMoEExperts(
-            vllm_config,
-            checkpoint_format=checkpoint_format,
+        kwargs: dict[str, Any] = dict(
             weight_format=weight_format,
             num_experts=self.n_physical_experts,
             num_local_experts=self.n_local_physical_experts,
@@ -398,6 +429,14 @@ class Qwen4ExpMegaMoeBlock(nn.Module):
             intermediate_size=config.moe_intermediate_size,
             prefix=f"{prefix}.experts",
         )
+        if isinstance(vllm_config.quant_config, CompressedTensorsConfig):
+            self.experts = Qwen4ExpCTMegaMoEExperts(
+                vllm_config, activation=MegaMoEActivation(), **kwargs
+            )
+        else:
+            self.experts = Qwen4ExpMegaMoEExperts(
+                vllm_config, checkpoint_format=checkpoint_format, **kwargs
+            )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         def route():

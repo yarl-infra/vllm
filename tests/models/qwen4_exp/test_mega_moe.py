@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from compressed_tensors.quantization import preset_name_to_scheme
 
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
@@ -14,6 +15,9 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP8,
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
@@ -26,6 +30,7 @@ from vllm.model_executor.model_loader.reload import (
     record_metadata_for_reloading,
 )
 from vllm.models.qwen4_exp.nvidia.mega_moe import (
+    Qwen4ExpCTMegaMoEExperts,
     Qwen4ExpMegaMoEExperts,
     mega_moe_expert_formats,
 )
@@ -93,7 +98,7 @@ def _experts(cls, fmt, num_local, start, num_logical, checkpoint_format=None):
         hidden_size=HIDDEN,
         intermediate_size=INTER,
     )
-    if cls is DeepGemmMegaMoEExperts:
+    if cls in (DeepGemmMegaMoEExperts, Qwen4ExpCTMegaMoEExperts):
         kwargs["activation"] = MegaMoEActivation()
     else:
         kwargs["checkpoint_format"] = checkpoint_format
@@ -275,3 +280,46 @@ def test_layerwise_reload_replaces_routed_experts(any_device_mega_moe):
     _assert_same_experts(experts, _expected(checkpoint_format, fmt, new, 2, 0, 2))
     # CUDA graphs keep pointing at the same storage.
     assert {n: p.data_ptr() for n, p in experts.named_parameters()} == pointers
+
+
+def test_ct_routes_excluded_layers_to_bf16():
+    target = r"re:.*\.experts\..*"
+    scheme = preset_name_to_scheme("MXFP8", [target])
+    config = CompressedTensorsConfig(
+        target_scheme_map={
+            target: {
+                "weights": scheme.weights,
+                "input_activations": scheme.input_activations,
+            }
+        },
+        ignore=[r"re:.*\.layers\.47\..*", r"re:mtp\..*"],
+        quant_format="float-quantized",
+    )
+    vc = SimpleNamespace(
+        quant_config=config,
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_experts=4)),
+    )
+    for prefix, fmt in (
+        ("model.layers.3.mlp.experts", MEGA_MOE_MXFP8),
+        ("model.layers.47.mlp.experts", MEGA_MOE_BF16),
+        ("mtp.layers.48.mlp.experts", MEGA_MOE_BF16),
+    ):
+        assert mega_moe_expert_formats(vc, prefix) == (fmt.name, fmt)
+
+
+@pytest.mark.parametrize("fmt", [MEGA_MOE_MXFP8, MEGA_MOE_BF16])
+def test_ct_experts_load_split_shards(any_device_mega_moe, fmt):
+    generator = torch.Generator().manual_seed(7)
+    experts = _experts(Qwen4ExpCTMegaMoEExperts, fmt, 2, 2, 4)
+    ckpt = _checkpoint(fmt.name, 4, generator)
+    names = _names(fmt.name, ckpt, generator)
+    for name, tensor in names:
+        list(experts.load_weights([(name, tensor)]))
+    experts.process_weights_after_loading()
+    _assert_same_experts(experts, _expected(fmt.name, fmt, ckpt, 2, 2, 4))
+
+    suffix = "weight" if fmt == MEGA_MOE_BF16 else "weight_scale"
+    missing = f"3.gate_proj.{suffix}"
+    list(experts.load_weights((n, t) for n, t in names if n != missing))
+    with pytest.raises(ValueError, match="missing"):
+        experts.process_weights_after_loading()
