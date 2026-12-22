@@ -32,6 +32,7 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     fused_grouped_topk,
 )
@@ -239,6 +240,21 @@ class Glm5NextMLP(nn.Module):
         return x
 
 
+class _HopperBF16MoEConfig(FusedMoEConfig):
+    def __post_init__(self) -> None:
+        self.moe_backend = "triton"
+        super().__post_init__()
+
+
+def _expert_param_name(name: str, params: dict[str, nn.Parameter]) -> str:
+    # On Hopper, BF16 layers use a MoERunner alongside the FP8 MegaMoE layers.
+    if name not in params and current_platform.is_device_capability(90):
+        nested = name.replace(".experts.", ".experts.routed_experts.", 1)
+        if nested in params:
+            return nested
+    return name
+
+
 class Glm5NextMoE(nn.Module):
     def __init__(
         self,
@@ -307,6 +323,29 @@ class Glm5NextMoE(nn.Module):
         self.ct_mega_moe = self.use_mega_moe and isinstance(
             quant_config, CompressedTensorsConfig
         )
+        moe_config_cls = None
+        if self.ct_mega_moe:
+            from vllm.model_executor.layers.fused_moe.compressed_tensors_mega_moe import (  # noqa: E501
+                ct_expert_format,
+            )
+            from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+                MEGA_MOE_BF16,
+            )
+
+            assert isinstance(quant_config, CompressedTensorsConfig)
+            sm90 = current_platform.is_device_capability(90)
+            self.ct_format = ct_expert_format(
+                quant_config,
+                prefix,
+                self.n_routed_experts,
+                "shared_experts" if config.n_shared_experts else None,
+                sm90_block_fp8=sm90,
+            )
+            # Hopper MegaMoE has no BF16 kernel for excluded layers or MTP.
+            if sm90 and self.ct_format == MEGA_MOE_BF16:
+                self.use_mega_moe = self.ct_mega_moe = False
+                quant_config = None
+                moe_config_cls = _HopperBF16MoEConfig
         if (
             config.n_shared_experts is None
             or self.is_fused_shared_expert_enabled
@@ -332,6 +371,7 @@ class Glm5NextMoE(nn.Module):
             return
 
         self.experts = FusedMoEFactory(
+            moe_config_cls=moe_config_cls,
             shared_experts=self.shared_experts,
             gate=self.gate,
             num_experts=config.n_routed_experts,
@@ -395,7 +435,7 @@ class Glm5NextMoE(nn.Module):
             and weight_block_size is None
         ):
             raise NotImplementedError(
-                "GLM-5.3 MegaMoE requires BF16, block-FP8 or compressed-tensors MXFP8."
+                "GLM-5.3 MegaMoE requires BF16, block-FP8 or compressed-tensors FP8."
             )
         if self.n_physical_experts % self.ep_size != 0:
             raise ValueError(
@@ -418,18 +458,11 @@ class Glm5NextMoE(nn.Module):
         if self.ct_mega_moe:
             from vllm.model_executor.layers.fused_moe.compressed_tensors_mega_moe import (  # noqa: E501
                 CompressedTensorsMegaMoEExperts,
-                ct_expert_format,
             )
 
-            assert isinstance(quant_config, CompressedTensorsConfig)
             self.experts = CompressedTensorsMegaMoEExperts(
                 vllm_config,
-                weight_format=ct_expert_format(
-                    quant_config,
-                    prefix,
-                    self.n_routed_experts,
-                    "shared_experts" if config.n_shared_experts else None,
-                ),
+                weight_format=self.ct_format,
                 **kwargs,
             )
         else:
@@ -1157,7 +1190,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 continue
             if self.use_mega_moe and ".shared_experts." in name:
                 mlp = self.get_submodule(name.partition(".shared_experts.")[0])
-                if mlp.experts.has_fused_shared_experts:
+                if mlp.use_mega_moe and mlp.experts.has_fused_shared_experts:
                     loaded_params.add(
                         mlp.experts.load_shared_expert_weight(name, loaded_weight)
                     )
@@ -1220,6 +1253,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                     name_mapped = name.replace(weight_name, param_name)
                     if is_pp_missing_parameter(name_mapped, self):
                         continue
+                    if self.use_mega_moe:
+                        name_mapped = _expert_param_name(name_mapped, params_dict)
                     param = params_dict[name_mapped]
                     weight_loader = param.weight_loader
                     success = weight_loader(

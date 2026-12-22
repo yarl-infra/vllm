@@ -39,6 +39,7 @@ from .model import (
     Glm5NextDecoderLayer,
     Glm5NextMLAAttention,
     Glm5NextMoE,
+    _expert_param_name,
     _fused_shared_expert_name,
     _mla_proj_checkpoint_tensor,
     _num_fused_shared_experts,
@@ -380,7 +381,7 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             name = self._rewrite_spec_layer_name(spec_layer, name)
             if self.use_mega_moe and ".shared_experts." in name:
                 mlp = self.get_submodule(name.partition(".shared_experts.")[0])
-                if mlp.experts.has_fused_shared_experts:
+                if mlp.use_mega_moe and mlp.experts.has_fused_shared_experts:
                     loaded_params.add(
                         mlp.experts.load_shared_expert_weight(name, loaded_weight)
                     )
@@ -423,6 +424,8 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                         continue
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
+                    if self.use_mega_moe:
+                        name_mapped = _expert_param_name(name_mapped, params_dict)
                     param = params_dict[name_mapped]
                     weight_loader = typing.cast(
                         Callable[..., bool], param.weight_loader

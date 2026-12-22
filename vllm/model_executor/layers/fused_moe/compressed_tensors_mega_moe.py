@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Direct loading of compressed-tensors MXFP8 experts for DeepGEMM MegaMoE."""
+"""Direct loading of compressed-tensors FP8 experts for DeepGEMM MegaMoE."""
 
 import torch
 from compressed_tensors.quantization import QuantizationArgs
@@ -8,6 +8,7 @@ from torch import nn
 
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
+    MEGA_MOE_FP8_BLOCK_SM90,
     MEGA_MOE_MXFP8,
     DeepGemmMegaMoEExperts,
     MegaMoEWeightFormat,
@@ -22,6 +23,8 @@ def ct_expert_format(
     prefix: str,
     num_experts: int,
     shared_expert_name: str | None,
+    *,
+    sm90_block_fp8: bool = False,
 ) -> MegaMoEWeightFormat:
     """Resolve the single kernel format for all projections of a routed layer."""
     probe = nn.Linear(1, 1, bias=False, device="meta")
@@ -39,6 +42,27 @@ def ct_expert_format(
         return MEGA_MOE_BF16
     weights = first.get("weights")
     inputs = first.get("input_activations")
+    if sm90_block_fp8:
+        if not (
+            isinstance(weights, QuantizationArgs)
+            and isinstance(inputs, QuantizationArgs)
+            and quant_config._is_fp8_w8a8(weights, inputs)
+            and weights.num_bits == inputs.num_bits == 8
+            and weights.strategy == "block"
+            and weights.block_structure == [128, 128]
+            and inputs.strategy == "group"
+            and inputs.group_size == 128
+            and inputs.dynamic
+            and inputs.symmetric
+            and weights.scale_dtype in (None, torch.float32)
+            and inputs.scale_dtype in (None, torch.float32)
+            and first.get("output_activations") is None
+        ):
+            raise ValueError(
+                f"{prefix}: expected symmetric FP8 weights in 128x128 blocks "
+                "and dynamic FP8 inputs in groups of 128 on SM90"
+            )
+        return MEGA_MOE_FP8_BLOCK_SM90
     if not (
         isinstance(weights, QuantizationArgs)
         and quant_config._is_mxfp8(weights)
@@ -76,7 +100,11 @@ class CompressedTensorsMegaMoEExperts(DeepGemmMegaMoEExperts):
         n, k = self.intermediate_size, self.hidden_size
         if shard_id == "w2":
             n, k = k, n
-        if scale:
+        if scale and self.weight_format == MEGA_MOE_FP8_BLOCK_SM90:
+            if loaded_weight.dtype != torch.float32:
+                raise ValueError(f"{weight_name}: expected FP32 block scales")
+            n, k = n // 128, k // 128
+        elif scale:
             if spec.scale_group_k is None or loaded_weight.dtype not in (
                 torch.uint8,
                 torch.float8_e8m0fnu,
@@ -99,6 +127,22 @@ class CompressedTensorsMegaMoEExperts(DeepGemmMegaMoEExperts):
                 self._received.add((local_id, shard_id, scale))
         return loaded if return_success else None
 
+    def _load_weight(
+        self,
+        dst: torch.Tensor,
+        src: torch.Tensor,
+        shard_id: str,
+        is_scale: bool,
+    ) -> None:
+        if is_scale and self.weight_format == MEGA_MOE_FP8_BLOCK_SM90:
+            # SM90 interleaves gate/up scales by one block row, weights by 8 rows.
+            if shard_id != "w2":
+                offset = 0 if shard_id == "w1" else 1
+                dst = dst[offset::2]
+            dst.copy_(src)
+            return
+        super()._load_weight(dst, src, shard_id, is_scale)
+
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
         # A dummy cold start has no shards. A reload can span many load_weights calls.
@@ -106,7 +150,8 @@ class CompressedTensorsMegaMoEExperts(DeepGemmMegaMoEExperts):
         cold_start, self._cold_start = self._cold_start, False
         if cold_start and not received:
             return
-        fields = (False, True) if self.weight_format == MEGA_MOE_MXFP8 else (False,)
+        has_scales = self.weight_format in (MEGA_MOE_MXFP8, MEGA_MOE_FP8_BLOCK_SM90)
+        fields = (False, True) if has_scales else (False,)
         if len(received) != self.num_local_experts * 3 * len(fields):
             missing = next(
                 (i, shard, scale)

@@ -435,7 +435,8 @@ def test_ct_expert_format_resolves_all_projections():
 
 
 @pytest.mark.parametrize("mode", ["direct", "layerwise"])
-def test_ct_reload_split_scales(monkeypatch, mode):
+@pytest.mark.parametrize("sm90", [False, True])
+def test_ct_reload_split_scales(monkeypatch, mode, sm90):
     monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
@@ -449,7 +450,7 @@ def test_ct_reload_split_scales(monkeypatch, mode):
         top_k=2,
         hidden_size=HIDDEN,
         intermediate_size=INTER,
-        weight_format=MEGA_MOE_MXFP8,
+        weight_format=MEGA_MOE_FP8_BLOCK_SM90 if sm90 else MEGA_MOE_MXFP8,
         activation=MegaMoEActivation("swiglu", clamp=10.0),
     )
     model_config = SimpleNamespace(
@@ -461,21 +462,53 @@ def test_ct_reload_split_scales(monkeypatch, mode):
     ptrs = [p.data_ptr() for p in experts.parameters()]
     for seed in (1, 2):
         w13, s13, w2, s2 = _checkpoint(seed).values()
-        w13, s13 = requant_block_fp8_to_ue8m0(w13, s13)
-        w2, s2 = requant_block_fp8_to_ue8m0(w2, s2)
+        if not sm90:
+            w13, s13 = requant_block_fp8_to_ue8m0(w13, s13)
+            w2, s2 = requant_block_fp8_to_ue8m0(w2, s2)
         weights = {"w13_weight": w13, "w2_weight": w2}
         scales = {"w13_weight_scale": s13, "w2_weight_scale": s2}
         start_reload(experts)
         _load_shuffled(experts, scales, seed)
         _load_shuffled(experts, weights, seed)
         finish_reload(experts, model_config, device)
-        expected = _reference_mega_moe_layout(
-            *(t[LOCAL_EXPERTS] for t in (w13, s13, w2, s2))
-        )
-        _assert_layout(_routed(experts), expected)
+        layout = _sm90_layout if sm90 else _reference_mega_moe_layout
+        expected = layout(*(t[LOCAL_EXPERTS] for t in (w13, s13, w2, s2)))
+        _assert_layout(_routed(experts), expected, sm90)
         assert [p.data_ptr() for p in experts.parameters()] == ptrs
 
     start_reload(experts)
     _load_shuffled(experts, weights, seed)
     with pytest.raises(ValueError, match="missing"):
         finish_reload(experts, model_config, device)
+
+
+def test_ct_block_fp8_requires_sm90_and_matching_groups():
+    target = r"re:.*\.experts\..*"
+    scheme = preset_name_to_scheme("FP8_BLOCK", [target])
+    config = CompressedTensorsConfig(
+        target_scheme_map={
+            target: {
+                "weights": scheme.weights,
+                "input_activations": scheme.input_activations,
+            }
+        },
+        ignore=[r"re:.*\.layers\.37\..*"],
+        quant_format="float-quantized",
+    )
+
+    def resolve(layer, enabled=True):
+        return ct_expert_format(
+            config,
+            f"model.layers.{layer}.mlp",
+            NUM_EXPERTS,
+            "shared_experts",
+            sm90_block_fp8=enabled,
+        )
+
+    assert resolve(3) == MEGA_MOE_FP8_BLOCK_SM90
+    assert resolve(37) == MEGA_MOE_BF16
+    with pytest.raises(ValueError):
+        resolve(3, False)
+    scheme.input_activations.group_size = 64
+    with pytest.raises(ValueError):
+        resolve(3)
