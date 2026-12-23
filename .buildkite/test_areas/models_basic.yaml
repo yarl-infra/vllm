@@ -523,6 +523,7 @@ steps:
   timeout_in_minutes: 20
   device: h200_35gb
   source_file_dependencies:
+  - vllm/config/vllm.py
   - vllm/models/glm5next/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - tests/models/glm5next/

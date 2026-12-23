@@ -12,6 +12,7 @@ from tests.v1.attention.utils import (
     create_vllm_config,
 )
 from vllm.config import SpeculativeConfig, set_current_vllm_config
+from vllm.engine.arg_utils import EngineArgs
 from vllm.forward_context import set_forward_context
 from vllm.models.glm5next.common.kda import Glm5NextLinearAttention
 from vllm.models.glm5next.common.model import Glm5NextForCausalLM
@@ -26,6 +27,56 @@ from vllm.v1.worker.utils import allocate_kv_cache, bind_kv_cache_to_layers
 
 D, LOWER_BOUND, EPS, STEPS = 128, -5.0, 1e-5, 8
 L, R = kda_replayssm.WINDOW, kda_replayssm.RING_LEN
+
+
+@pytest.mark.parametrize(
+    "transfer,cache,accepted",
+    [
+        ({}, {}, True),
+        ({"kv_role": "kv_producer"}, {}, False),
+        ({"kv_connector": "SimpleCPUOffloadConnector"}, {}, False),
+        (
+            {"kv_connector_extra_config": {"spec_name": "TieringOffloadingSpec"}},
+            {},
+            False,
+        ),
+        (
+            {
+                "kv_connector_module_path": (
+                    "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector"
+                )
+            },
+            {},
+            False,
+        ),
+        ({"kv_connector_extra_config": {"spec_module_path": "custom.spec"}}, {}, False),
+        ({}, {"enable_prefix_caching": False}, False),
+        ({}, {"prefix_match_unit": 16}, False),
+    ],
+)
+def test_glm_replayssm_native_offload_config(model_dir, transfer, cache, accepted):
+    """Only the tested block-aligned native CPU transfer path is admitted."""
+    args = EngineArgs(
+        model=model_dir,
+        skip_tokenizer_init=True,
+        max_model_len=4096,
+        use_replayssm=True,
+        enable_prefix_caching=cache.get("enable_prefix_caching", True),
+        prefix_match_unit=cache.get("prefix_match_unit"),
+        speculative_config={"method": "ngram", "num_speculative_tokens": 5},
+        kv_transfer_config={
+            "kv_connector": "OffloadingConnector",
+            "kv_role": "kv_both",
+            **transfer,
+        },
+    )
+    if accepted:
+        config = args.create_engine_config()
+        assert config.kv_transfer_config.kv_connector == "OffloadingConnector"
+        assert config.cache_config.use_replayssm
+    else:
+        with pytest.raises(ValueError, match="--use-replayssm"):
+            args.create_engine_config()
 
 
 class _Case:

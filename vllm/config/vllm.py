@@ -4142,10 +4142,30 @@ class VllmConfig:
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
         ):
-            raise ValueError(
-                "--use-replayssm is incompatible with KV connectors "
-                "(P/D disaggregation, KV cache offload)"
+            transfer = self.kv_transfer_config
+            native_glm_offload = (
+                self.model_config is not None
+                and self.model_config.architecture
+                in ("Glm5NextForCausalLM", "Glm5NextForConditionalGeneration")
+                and self.num_speculative_tokens > 0
+                and self.cache_config.enable_prefix_caching
+                and self.cache_config.prefix_match_unit is None
+                and transfer.kv_connector == "OffloadingConnector"
+                and transfer.kv_role == "kv_both"
+                and transfer.kv_connector_module_path is None
+                and transfer.kv_connector_extra_config.get(
+                    "spec_name", "CPUOffloadingSpec"
+                )
+                == "CPUOffloadingSpec"
+                and transfer.kv_connector_extra_config.get("spec_module_path") is None
             )
+            if not native_glm_offload:
+                raise ValueError(
+                    "--use-replayssm supports KV offload only for GLM with "
+                    "speculative decoding, "
+                    "block-aligned prefix caching and the native "
+                    "OffloadingConnector (CPUOffloadingSpec, kv_both)"
+                )
         return self
 
     @model_validator(mode="after")

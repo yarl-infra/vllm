@@ -68,6 +68,26 @@ block, and the hash unit must be divisible by the DCP size.
 Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead
 resolved by the core prefix cache.
 
+### GLM ReplaySSM
+
+GLM-5.3-Flash with speculative decoding and `--use-replayssm` supports the
+native CPU `OffloadingConnector` with `kv_role="kv_both"` and prefix caching.
+Keep `prefix_match_unit` unset: this path restores block-aligned checkpoints,
+including the convolution state, recurrent state and ReplaySSM trackers.
+Custom connector modules, other offloading specs and P/D disaggregation are
+not supported with GLM ReplaySSM.
+
+For example, add `--kv-offloading-backend native --kv-offloading-size 8` to
+the existing GLM MTP/ReplaySSM command. Each DP engine has its own CPU cache;
+this does not share prefixes across DP engines. The CPU allocation is in
+addition to model-weight and optimizer offload memory.
+
+With routed experts enabled, external hits are limited to positions whose
+routes are retained or already held by the client through
+`routed_experts_prompt_start`. A missing routing history causes recomputation.
+For RL, invalidate the connector as well as the GPU prefix cache when weights
+change: `reset_prefix_cache(reset_connector=True)`.
+
 ## Single-Tier Setup (CPU Only)
 
 ```bash
