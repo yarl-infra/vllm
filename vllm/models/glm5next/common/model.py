@@ -375,10 +375,6 @@ class Glm5NextMoE(nn.Module):
                 "GLM-5.3 MegaMoE requires expert parallel. Enable it with "
                 "--enable-expert-parallel, or pick a different moe backend."
             )
-        if self.tp_size != 1:
-            raise NotImplementedError(
-                "GLM-5.3 MegaMoE requires tensor_parallel_size=1 (DP + EP)."
-            )
         if (config.n_group or 1) > 1 or (config.topk_group or 1) > 1:
             raise NotImplementedError("GLM-5.3 MegaMoE requires one expert group.")
         if config.scoring_func != "sigmoid" or config.topk_method != "noaux_tc":
@@ -424,6 +420,14 @@ class Glm5NextMoE(nn.Module):
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         if self.use_mega_moe:
+            num_tokens = hidden_states.shape[0]
+            # Attention leaves the tokens replicated across TP ranks unless the
+            # decoder is already sequence parallel. MegaMoE dispatches across
+            # the whole EP group, so each TP rank must contribute distinct
+            # tokens. MTP layers also enter here with replicated tokens.
+            gather_output = self.tp_size > 1 and not already_sequence_parallel
+            if gather_output:
+                hidden_states = sequence_parallel_chunk(hidden_states)
             router_logits, _ = self.gate(hidden_states)
             topk_weights, topk_ids = fused_grouped_topk(
                 hidden_states,
@@ -436,7 +440,10 @@ class Glm5NextMoE(nn.Module):
                 scoring_func="sigmoid",
                 routed_scaling_factor=self.routed_scaling_factor,
             )
-            return self.experts(hidden_states, topk_weights, topk_ids)
+            output = self.experts(hidden_states, topk_weights, topk_ids)
+            if gather_output:
+                output = tensor_model_parallel_all_gather(output, 0)[:num_tokens]
+            return output
 
         num_tokens, hidden_dim = hidden_states.shape
 
