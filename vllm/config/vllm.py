@@ -4042,6 +4042,17 @@ class VllmConfig:
             )
         return self
 
+    def _supports_replayssm_mooncake_store(self, transfer: KVTransferConfig) -> bool:
+        # Rank-local Store copies the complete Mamba checkpoint. At a block
+        # boundary it is self-contained, even when live rings use scratch pages.
+        return (
+            transfer.kv_connector == "MooncakeStoreConnector"
+            and transfer.kv_connector_module_path is None
+            and transfer.kv_role == "kv_both"
+            and self.cache_config.enable_prefix_caching
+            and self.cache_config.prefix_match_unit is None
+        )
+
     @model_validator(mode="after")
     def validate_mamba_cached_kernel(self) -> "VllmConfig":
         if not self.cache_config.use_replayssm:
@@ -4143,11 +4154,17 @@ class VllmConfig:
             and not self.cache_config.use_kda_recoverssm
         ):
             transfer = self.kv_transfer_config
-            native_glm_offload = (
-                self.model_config is not None
-                and self.model_config.architecture
-                in ("Glm5NextForCausalLM", "Glm5NextForConditionalGeneration")
+            arch = self.model_config.architecture if self.model_config else ""
+            glm_spec = (
+                arch in ("Glm5NextForCausalLM", "Glm5NextForConditionalGeneration")
                 and self.num_speculative_tokens > 0
+            )
+            qwen_gdn = (
+                arch.startswith(("Qwen3_5", "Qwen4Exp", "Qwen4Moe"))
+                and self.num_speculative_tokens == 0
+            )
+            native_glm_offload = (
+                glm_spec
                 and self.cache_config.enable_prefix_caching
                 and self.cache_config.prefix_match_unit is None
                 and transfer.kv_connector == "OffloadingConnector"
@@ -4159,12 +4176,16 @@ class VllmConfig:
                 == "CPUOffloadingSpec"
                 and transfer.kv_connector_extra_config.get("spec_module_path") is None
             )
-            if not native_glm_offload:
+            mooncake_offload = (
+                glm_spec or qwen_gdn
+            ) and self._supports_replayssm_mooncake_store(transfer)
+            if not (native_glm_offload or mooncake_offload):
                 raise ValueError(
-                    "--use-replayssm supports KV offload only for GLM with "
-                    "speculative decoding, "
-                    "block-aligned prefix caching and the native "
-                    "OffloadingConnector (CPUOffloadingSpec, kv_both)"
+                    "--use-replayssm requires block-aligned prefix caching and "
+                    "kv_both for KV offload. GLM with speculative decoding supports "
+                    "the native OffloadingConnector (CPUOffloadingSpec) or "
+                    "MooncakeStoreConnector. Qwen GDN with standard decoding "
+                    "supports MooncakeStoreConnector only."
                 )
         return self
 
@@ -4221,11 +4242,13 @@ class VllmConfig:
                 and self.kv_transfer_config.kv_connector_module_path is None
                 and self.cache_config.enable_prefix_caching
             )
-            if not native_aligned_offload:
+            if not (
+                native_aligned_offload
+                or self._supports_replayssm_mooncake_store(self.kv_transfer_config)
+            ):
                 raise ValueError(
-                    "--use-replayssm-spec only supports the native "
-                    "OffloadingConnector with prefix caching; "
-                    "other KV connectors are unsupported"
+                    "--use-replayssm-spec requires prefix caching with the native "
+                    "OffloadingConnector or MooncakeStoreConnector (kv_both)"
                 )
         # The ring holds L = B + max_spec_len slots and flushes once the next
         # window would not fit, so B below max_spec_len can never seat a window.
