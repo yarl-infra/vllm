@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import regex as re
@@ -9,6 +10,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
@@ -19,6 +21,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.flashinfer_mega import (
     MEGA_MHC_KERNEL,
@@ -99,6 +102,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
+    sp_padding_mask,
     sp_reduce_scatter,
     sp_shard,
 )
@@ -263,10 +267,10 @@ class Glm5NextMoE(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         routed_scale_mode: RoutedScaleMode = RoutedScaleMode.ROUTER,
+        is_mtp_layer: bool = False,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
-        self.use_sequence_parallel = False  # Read by the MegaMoE warmup.
         self.tp_rank = get_tensor_model_parallel_rank()
 
         self.routed_scaling_factor = config.routed_scaling_factor
@@ -278,6 +282,10 @@ class Glm5NextMoE(nn.Module):
         self.n_shared_experts: int = config.n_shared_experts
 
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
+        # The MegaMoE warmup needs the local row count and mask alignment.
+        self.use_sequence_parallel = (
+            self.is_sequence_parallel and config.mhc and not is_mtp_layer
+        )
 
         if config.hidden_act != "silu":
             raise ValueError(
@@ -409,6 +417,7 @@ class Glm5NextMoE(nn.Module):
     ) -> None:
         """CT experts keep the BF16 shared MLP separate from the routed kernel."""
         from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+            MEGA_MOE_FP8_BLOCK_SM90,
             MegaMoEActivation,
         )
         from vllm.models.glm5next.nvidia.mega_moe import Glm5NextMegaMoEExperts
@@ -418,9 +427,14 @@ class Glm5NextMoE(nn.Module):
                 "GLM-5.3 MegaMoE requires expert parallel. Enable it with "
                 "--enable-expert-parallel, or pick a different moe backend."
             )
-        if self.tp_size != 1:
+        if self.tp_size != 1 and not (
+            self.use_sequence_parallel
+            and self.ct_mega_moe
+            and self.ct_format == MEGA_MOE_FP8_BLOCK_SM90
+        ):
             raise NotImplementedError(
-                "GLM-5.3 MegaMoE requires tensor_parallel_size=1 (DP + EP)."
+                "GLM-5.3 MegaMoE with TP > 1 requires sequence-parallel mHC "
+                "and compressed-tensors block FP8 on SM90."
             )
         if (config.n_group or 1) > 1 or (config.topk_group or 1) > 1:
             raise NotImplementedError("GLM-5.3 MegaMoE requires one expert group.")
@@ -608,6 +622,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 parallel_config=parallel_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
+                is_mtp_layer=is_mtp_layer,
             )
         else:
             self.mlp = Glm5NextMLP(
@@ -948,6 +963,23 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
 
+@contextmanager
+def _mega_moe_sp_padding(hidden_states: torch.Tensor) -> Generator[None, None, None]:
+    if not envs.VLLM_MOE_SKIP_PADDING or not is_forward_context_available():
+        yield
+        return
+
+    ctx = get_forward_context()
+    mask = ctx.is_padding
+    ctx.is_padding = sp_padding_mask(
+        mask[: hidden_states.shape[0]] if mask is not None else None, hidden_states
+    )
+    try:
+        yield
+    finally:
+        ctx.is_padding = mask
+
+
 class Glm5NextModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1071,21 +1103,29 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             comb = None
 
         full_num_tokens = positions.shape[0]
-        if self.is_sequence_parallel:
-            hidden_states = sp_shard(hidden_states)
+        padding = (
+            _mega_moe_sp_padding(hidden_states)
+            if self.is_sequence_parallel and self.use_mega_moe
+            else nullcontext()
+        )
+        with padding:
+            if self.is_sequence_parallel:
+                hidden_states = sp_shard(hidden_states)
 
-        aux_hidden_states: list[torch.Tensor] = []
-        for idx, layer in enumerate(self._active_layers, start=self.start_layer):
-            if idx in self.aux_hidden_state_layers:
-                aux_hidden_state = self._aux_hidden_state(
-                    hidden_states, residual, post, comb
+            aux_hidden_states: list[torch.Tensor] = []
+            for idx, layer in enumerate(self._active_layers, start=self.start_layer):
+                if idx in self.aux_hidden_state_layers:
+                    aux_hidden_state = self._aux_hidden_state(
+                        hidden_states, residual, post, comb
+                    )
+                    if self.is_sequence_parallel:
+                        aux_hidden_state = sp_all_gather(aux_hidden_state)[
+                            :full_num_tokens
+                        ]
+                    aux_hidden_states.append(aux_hidden_state)
+                hidden_states, residual, post, comb = layer(
+                    positions, hidden_states, residual, post, comb
                 )
-                if self.is_sequence_parallel:
-                    aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
-                aux_hidden_states.append(aux_hidden_state)
-            hidden_states, residual, post, comb = layer(
-                positions, hidden_states, residual, post, comb
-            )
 
         if not get_pp_group().is_last_rank:
             # PP is gated off for GLM-5.3-Flash (no make_empty_intermediate_tensors),
