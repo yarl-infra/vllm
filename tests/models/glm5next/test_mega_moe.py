@@ -404,12 +404,14 @@ def test_bf16_checkpoint_loads_as_is():
     assert torch.equal(experts.shared_l2_weight, shared2)
 
 
-def test_ct_expert_format_resolves_all_projections():
-    target = r"re:.*\.experts\..*"
-    scheme = preset_name_to_scheme("MXFP8", [target])
-    config = CompressedTensorsConfig(
+EXPERT_TARGET = r"re:.*\.experts\..*"
+
+
+def _ct_mxfp8_config():
+    scheme = preset_name_to_scheme("MXFP8", [EXPERT_TARGET])
+    return CompressedTensorsConfig(
         target_scheme_map={
-            target: {
+            EXPERT_TARGET: {
                 "weights": scheme.weights,
                 "input_activations": scheme.input_activations,
             }
@@ -417,6 +419,54 @@ def test_ct_expert_format_resolves_all_projections():
         ignore=[r"re:.*\.layers\.4\..*"],
         quant_format="float-quantized",
     )
+
+
+@pytest.mark.parametrize(
+    ("layer", "mtp", "expected"),
+    [(3, False, MEGA_MOE_MXFP8), (4, False, MEGA_MOE_BF16), (4, True, MEGA_MOE_BF16)],
+)
+def test_ct_sequence_parallel_experts(
+    default_vllm_config, monkeypatch, layer, mtp, expected
+):
+    from transformers import Glm5NextTextConfig
+
+    from vllm.distributed import parallel_state
+    from vllm.models.glm5next.common.model import Glm5NextMoE
+
+    pc = default_vllm_config.parallel_config
+    pc.enable_expert_parallel = True
+    pc.tensor_parallel_size = 4
+    pc.data_parallel_size = 2
+    pc.all2all_backend = "allgather_reducescatter"
+    default_vllm_config.kernel_config.moe_backend = "deep_gemm_mega_moe"
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=4, rank_in_group=0)
+    )
+    ep = SimpleNamespace(
+        device_group=torch.distributed.ProcessGroup(0, 8), rank_in_group=0
+    )
+    monkeypatch.setattr(parallel_state, "_EP", ep)
+
+    config = Glm5NextTextConfig(
+        mhc=True, scoring_func="sigmoid", topk_method="noaux_tc"
+    )
+    with torch.device("meta"):
+        moe = Glm5NextMoE(
+            config,
+            pc,
+            _ct_mxfp8_config(),
+            prefix=f"model.layers.{layer}.mlp",
+            is_mtp_layer=mtp,
+        )
+    assert moe.experts.weight_format == expected
+    assert moe.shared_experts.down_proj.weight.shape == (
+        config.hidden_size,
+        config.moe_intermediate_size,
+    )
+
+
+def test_ct_expert_format_resolves_all_projections():
+    config = _ct_mxfp8_config()
 
     def resolve(layer):
         return ct_expert_format(
@@ -429,7 +479,7 @@ def test_ct_expert_format_resolves_all_projections():
     with pytest.raises(ValueError, match="mixed CT schemes"):
         resolve(3)
     config.ignore.clear()
-    config.target_scheme_map["Linear"] = config.target_scheme_map[target]
+    config.target_scheme_map["Linear"] = config.target_scheme_map[EXPERT_TARGET]
     with pytest.raises(ValueError, match="BF16 shared experts"):
         resolve(3)
 

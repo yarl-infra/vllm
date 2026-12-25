@@ -282,6 +282,7 @@ class Glm5NextMoE(nn.Module):
         self.n_shared_experts: int = config.n_shared_experts
 
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
+        self.shard_mtp_input = self.is_sequence_parallel and is_mtp_layer
         # The MegaMoE warmup needs the local row count and mask alignment.
         self.use_sequence_parallel = (
             self.is_sequence_parallel and config.mhc and not is_mtp_layer
@@ -417,7 +418,7 @@ class Glm5NextMoE(nn.Module):
     ) -> None:
         """CT experts keep the BF16 shared MLP separate from the routed kernel."""
         from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
-            MEGA_MOE_FP8_BLOCK_SM90,
+            MEGA_MOE_BF16,
             MegaMoEActivation,
         )
         from vllm.models.glm5next.nvidia.mega_moe import Glm5NextMegaMoEExperts
@@ -428,13 +429,15 @@ class Glm5NextMoE(nn.Module):
                 "--enable-expert-parallel, or pick a different moe backend."
             )
         if self.tp_size != 1 and not (
-            self.use_sequence_parallel
-            and self.ct_mega_moe
-            and self.ct_format == MEGA_MOE_FP8_BLOCK_SM90
+            self.ct_mega_moe
+            and (
+                self.use_sequence_parallel
+                or (self.shard_mtp_input and self.ct_format == MEGA_MOE_BF16)
+            )
         ):
             raise NotImplementedError(
-                "GLM-5.3 MegaMoE with TP > 1 requires sequence-parallel mHC "
-                "and compressed-tensors block FP8 on SM90."
+                "GLM-5.3 MegaMoE with TP > 1 requires sequence-parallel "
+                "compressed-tensors experts with a supported weight format."
             )
         if (config.n_group or 1) > 1 or (config.topk_group or 1) > 1:
             raise NotImplementedError("GLM-5.3 MegaMoE requires one expert group.")
@@ -503,21 +506,16 @@ class Glm5NextMoE(nn.Module):
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         if self.use_mega_moe:
-            router_logits, _ = self.gate(hidden_states)
-            topk_weights, topk_ids = fused_grouped_topk(
-                hidden_states,
-                router_logits,
-                self.experts.top_k,
-                self.mega_renormalize,
-                self.gate.e_score_correction_bias.data,
-                num_expert_group=1,
-                topk_group=1,
-                scoring_func="sigmoid",
-                routed_scaling_factor=self.routed_scaling_factor,
-            )
-            return self.experts(
-                hidden_states, topk_weights, topk_ids, self.shared_experts
-            )
+            if self.shard_mtp_input and not already_sequence_parallel:
+                # MTP attention returns replicated rows. mHC and warmup supply shards.
+                with _mega_moe_sp_padding(hidden_states):
+                    local = self._forward_mega_moe(
+                        sequence_parallel_chunk(hidden_states)
+                    )
+                return tensor_model_parallel_all_gather(local, 0)[
+                    : hidden_states.shape[0]
+                ]
+            return self._forward_mega_moe(hidden_states)
 
         num_tokens, hidden_dim = hidden_states.shape
 
@@ -540,6 +538,21 @@ class Glm5NextMoE(nn.Module):
             final_hidden_states = final_hidden_states[:num_tokens]
 
         return final_hidden_states.view(num_tokens, hidden_dim)
+
+    def _forward_mega_moe(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        router_logits, _ = self.gate(hidden_states)
+        topk_weights, topk_ids = fused_grouped_topk(
+            hidden_states,
+            router_logits,
+            self.experts.top_k,
+            self.mega_renormalize,
+            self.gate.e_score_correction_bias.data,
+            num_expert_group=1,
+            topk_group=1,
+            scoring_func="sigmoid",
+            routed_scaling_factor=self.routed_scaling_factor,
+        )
+        return self.experts(hidden_states, topk_weights, topk_ids, self.shared_experts)
 
 
 class Glm5NextDecoderLayer(nn.Module):
