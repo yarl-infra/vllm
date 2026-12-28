@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, ClassVar, Literal
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager, nullcontext
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import regex as re
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
@@ -19,6 +21,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.flashinfer_mega import (
     MEGA_MHC_KERNEL,
@@ -32,6 +35,7 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
     fused_grouped_topk,
 )
@@ -57,6 +61,9 @@ from vllm.model_executor.layers.mhc import (
     hc_expand,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -95,6 +102,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
+    sp_padding_mask,
     sp_reduce_scatter,
     sp_shard,
 )
@@ -236,6 +244,21 @@ class Glm5NextMLP(nn.Module):
         return x
 
 
+class _HopperBF16MoEConfig(FusedMoEConfig):
+    def __post_init__(self) -> None:
+        self.moe_backend = "triton"
+        super().__post_init__()
+
+
+def _expert_param_name(name: str, params: dict[str, nn.Parameter]) -> str:
+    # On Hopper, BF16 layers use a MoERunner alongside the FP8 MegaMoE layers.
+    if name not in params and current_platform.is_device_capability(90):
+        nested = name.replace(".experts.", ".experts.routed_experts.", 1)
+        if nested in params:
+            return nested
+    return name
+
+
 class Glm5NextMoE(nn.Module):
     def __init__(
         self,
@@ -244,10 +267,10 @@ class Glm5NextMoE(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         routed_scale_mode: RoutedScaleMode = RoutedScaleMode.ROUTER,
+        is_mtp_layer: bool = False,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
-        self.use_sequence_parallel = False  # Read by the MegaMoE warmup.
         self.tp_rank = get_tensor_model_parallel_rank()
 
         self.routed_scaling_factor = config.routed_scaling_factor
@@ -259,6 +282,11 @@ class Glm5NextMoE(nn.Module):
         self.n_shared_experts: int = config.n_shared_experts
 
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
+        self.shard_mtp_input = self.is_sequence_parallel and is_mtp_layer
+        # The MegaMoE warmup needs the local row count and mask alignment.
+        self.use_sequence_parallel = (
+            self.is_sequence_parallel and config.mhc and not is_mtp_layer
+        )
 
         if config.hidden_act != "silu":
             raise ValueError(
@@ -301,11 +329,36 @@ class Glm5NextMoE(nn.Module):
             self.is_fused_shared_expert_enabled = resolve_layer_fused_shared_expert(
                 quant_config, prefix
             ) and _fused_shared_experts_tuned(parallel_config)
-        # MegaMoE owns the shared-expert weights itself.
+        self.ct_mega_moe = self.use_mega_moe and isinstance(
+            quant_config, CompressedTensorsConfig
+        )
+        moe_config_cls = None
+        if self.ct_mega_moe:
+            from vllm.model_executor.layers.fused_moe.compressed_tensors_mega_moe import (  # noqa: E501
+                ct_expert_format,
+            )
+            from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+                MEGA_MOE_BF16,
+            )
+
+            assert isinstance(quant_config, CompressedTensorsConfig)
+            sm90 = current_platform.is_device_capability(90)
+            self.ct_format = ct_expert_format(
+                quant_config,
+                prefix,
+                self.n_routed_experts,
+                "shared_experts" if config.n_shared_experts else None,
+                sm90_block_fp8=sm90,
+            )
+            # Hopper MegaMoE has no BF16 kernel for excluded layers or MTP.
+            if sm90 and self.ct_format == MEGA_MOE_BF16:
+                self.use_mega_moe = self.ct_mega_moe = False
+                quant_config = None
+                moe_config_cls = _HopperBF16MoEConfig
         if (
             config.n_shared_experts is None
             or self.is_fused_shared_expert_enabled
-            or self.use_mega_moe
+            or (self.use_mega_moe and not self.ct_mega_moe)
         ):
             self.shared_experts = None
         else:
@@ -315,7 +368,7 @@ class Glm5NextMoE(nn.Module):
                 hidden_size=config.hidden_size,
                 intermediate_size=intermediate_size,
                 hidden_act=config.hidden_act,
-                quant_config=quant_config,
+                quant_config=None if self.ct_mega_moe else quant_config,
                 is_sequence_parallel=self.is_sequence_parallel,
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
@@ -323,10 +376,15 @@ class Glm5NextMoE(nn.Module):
             )
 
         if self.use_mega_moe:
+            if self.is_sequence_parallel and not (config.mhc or is_mtp_layer):
+                raise NotImplementedError(
+                    "GLM MegaMoE with sequence parallelism requires an mHC decoder."
+                )
             self._init_mega_moe_experts(vllm_config, config, quant_config, prefix)
             return
 
         self.experts = FusedMoEFactory(
+            moe_config_cls=moe_config_cls,
             shared_experts=self.shared_experts,
             gate=self.gate,
             num_experts=config.n_routed_experts,
@@ -362,10 +420,9 @@ class Glm5NextMoE(nn.Module):
         quant_config: QuantizationConfig | None,
         prefix: str,
     ) -> None:
-        """DeepGEMM MegaMoE, BF16xBF16 for an unquantized checkpoint and
-        FP8xFP8 for a block-FP8 one: the kernel dispatches, runs the routed and
-        shared experts and combines across the EP group."""
+        """CT experts keep the BF16 shared MLP separate from the routed kernel."""
         from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+            MEGA_MOE_BF16,
             MegaMoEActivation,
         )
         from vllm.models.glm5next.nvidia.mega_moe import Glm5NextMegaMoEExperts
@@ -375,6 +432,18 @@ class Glm5NextMoE(nn.Module):
                 "GLM-5.3 MegaMoE requires expert parallel. Enable it with "
                 "--enable-expert-parallel, or pick a different moe backend."
             )
+        if (
+            self.ct_mega_moe
+            and self.tp_size > 1
+            and not (
+                self.use_sequence_parallel
+                or (self.shard_mtp_input and self.ct_format == MEGA_MOE_BF16)
+            )
+        ):
+            raise NotImplementedError(
+                "GLM-5.3 MegaMoE with TP > 1 requires sequence-parallel "
+                "compressed-tensors experts with a supported weight format."
+            )
         if (config.n_group or 1) > 1 or (config.topk_group or 1) > 1:
             raise NotImplementedError("GLM-5.3 MegaMoE requires one expert group.")
         if config.scoring_func != "sigmoid" or config.topk_method != "noaux_tc":
@@ -382,10 +451,13 @@ class Glm5NextMoE(nn.Module):
                 "GLM-5.3 MegaMoE requires sigmoid routing with a correction bias."
             )
         weight_block_size = getattr(quant_config, "weight_block_size", None)
-        if quant_config is not None and weight_block_size is None:
+        if (
+            not self.ct_mega_moe
+            and quant_config is not None
+            and weight_block_size is None
+        ):
             raise NotImplementedError(
-                "GLM-5.3 MegaMoE requires a BF16 or a block-FP8 checkpoint "
-                "(quantization_config.weight_block_size)."
+                "GLM-5.3 MegaMoE requires BF16, block-FP8 or compressed-tensors FP8."
             )
         if self.n_physical_experts % self.ep_size != 0:
             raise ValueError(
@@ -393,8 +465,7 @@ class Glm5NextMoE(nn.Module):
                 f"by ep_size={self.ep_size}."
             )
         self.mega_renormalize = config.norm_topk_prob
-        self.experts = Glm5NextMegaMoEExperts(
-            vllm_config,
+        kwargs: dict[str, Any] = dict(
             num_experts=self.n_physical_experts,
             num_local_experts=self.n_local_physical_experts,
             experts_start_idx=self.physical_expert_start,
@@ -402,16 +473,36 @@ class Glm5NextMoE(nn.Module):
             top_k=config.num_experts_per_tok,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
-            weight_block_size=None
-            if weight_block_size is None
-            else tuple(weight_block_size),
-            num_shared_experts=config.n_shared_experts or 0,
             activation=MegaMoEActivation("swiglu", clamp=config.swiglu_limit),
             prefix=f"{prefix}.experts",
         )
 
+        if self.ct_mega_moe:
+            from vllm.model_executor.layers.fused_moe.compressed_tensors_mega_moe import (  # noqa: E501
+                CompressedTensorsMegaMoEExperts,
+            )
+
+            self.experts = CompressedTensorsMegaMoEExperts(
+                vllm_config,
+                weight_format=self.ct_format,
+                **kwargs,
+            )
+        else:
+            self.experts = Glm5NextMegaMoEExperts(
+                vllm_config,
+                weight_block_size=None
+                if weight_block_size is None
+                else tuple(weight_block_size),
+                num_shared_experts=config.n_shared_experts or 0,
+                **kwargs,
+            )
+
     def finalize_mega_moe_weights(self) -> None:
-        if self.use_mega_moe and self.experts.weight_block_size is not None:
+        if (
+            self.use_mega_moe
+            and not self.ct_mega_moe
+            and self.experts.weight_block_size is not None
+        ):
             self.experts.finalize_block_fp8_weights()
 
     def forward(
@@ -420,30 +511,19 @@ class Glm5NextMoE(nn.Module):
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         if self.use_mega_moe:
-            num_tokens = hidden_states.shape[0]
-            # Attention leaves the tokens replicated across TP ranks unless the
-            # decoder is already sequence parallel. MegaMoE dispatches across
-            # the whole EP group, so each TP rank must contribute distinct
-            # tokens. MTP layers also enter here with replicated tokens.
-            gather_output = self.tp_size > 1 and not already_sequence_parallel
-            if gather_output:
-                hidden_states = sequence_parallel_chunk(hidden_states)
-            router_logits, _ = self.gate(hidden_states)
-            topk_weights, topk_ids = fused_grouped_topk(
-                hidden_states,
-                router_logits,
-                self.experts.top_k,
-                self.mega_renormalize,
-                self.gate.e_score_correction_bias.data,
-                num_expert_group=1,
-                topk_group=1,
-                scoring_func="sigmoid",
-                routed_scaling_factor=self.routed_scaling_factor,
-            )
-            output = self.experts(hidden_states, topk_weights, topk_ids)
-            if gather_output:
-                output = tensor_model_parallel_all_gather(output, 0)[:num_tokens]
-            return output
+            # mHC and its warmup already supply shards. MTP and TP-only
+            # attention return replicated rows, which EP must dispatch once.
+            if self.tp_size > 1 and not (
+                self.use_sequence_parallel or already_sequence_parallel
+            ):
+                with _mega_moe_sp_padding(hidden_states):
+                    local = self._forward_mega_moe(
+                        sequence_parallel_chunk(hidden_states)
+                    )
+                return tensor_model_parallel_all_gather(local, 0)[
+                    : hidden_states.shape[0]
+                ]
+            return self._forward_mega_moe(hidden_states)
 
         num_tokens, hidden_dim = hidden_states.shape
 
@@ -466,6 +546,21 @@ class Glm5NextMoE(nn.Module):
             final_hidden_states = final_hidden_states[:num_tokens]
 
         return final_hidden_states.view(num_tokens, hidden_dim)
+
+    def _forward_mega_moe(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        router_logits, _ = self.gate(hidden_states)
+        topk_weights, topk_ids = fused_grouped_topk(
+            hidden_states,
+            router_logits,
+            self.experts.top_k,
+            self.mega_renormalize,
+            self.gate.e_score_correction_bias.data,
+            num_expert_group=1,
+            topk_group=1,
+            scoring_func="sigmoid",
+            routed_scaling_factor=self.routed_scaling_factor,
+        )
+        return self.experts(hidden_states, topk_weights, topk_ids, self.shared_experts)
 
 
 class Glm5NextDecoderLayer(nn.Module):
@@ -548,6 +643,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 parallel_config=parallel_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
+                is_mtp_layer=is_mtp_layer,
             )
         else:
             self.mlp = Glm5NextMLP(
@@ -888,6 +984,23 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
 
+@contextmanager
+def _mega_moe_sp_padding(hidden_states: torch.Tensor) -> Generator[None, None, None]:
+    if not envs.VLLM_MOE_SKIP_PADDING or not is_forward_context_available():
+        yield
+        return
+
+    ctx = get_forward_context()
+    mask = ctx.is_padding
+    ctx.is_padding = sp_padding_mask(
+        mask[: hidden_states.shape[0]] if mask is not None else None, hidden_states
+    )
+    try:
+        yield
+    finally:
+        ctx.is_padding = mask
+
+
 class Glm5NextModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1011,21 +1124,29 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             comb = None
 
         full_num_tokens = positions.shape[0]
-        if self.is_sequence_parallel:
-            hidden_states = sp_shard(hidden_states)
+        padding = (
+            _mega_moe_sp_padding(hidden_states)
+            if self.is_sequence_parallel and self.use_mega_moe
+            else nullcontext()
+        )
+        with padding:
+            if self.is_sequence_parallel:
+                hidden_states = sp_shard(hidden_states)
 
-        aux_hidden_states: list[torch.Tensor] = []
-        for idx, layer in enumerate(self._active_layers, start=self.start_layer):
-            if idx in self.aux_hidden_state_layers:
-                aux_hidden_state = self._aux_hidden_state(
-                    hidden_states, residual, post, comb
+            aux_hidden_states: list[torch.Tensor] = []
+            for idx, layer in enumerate(self._active_layers, start=self.start_layer):
+                if idx in self.aux_hidden_state_layers:
+                    aux_hidden_state = self._aux_hidden_state(
+                        hidden_states, residual, post, comb
+                    )
+                    if self.is_sequence_parallel:
+                        aux_hidden_state = sp_all_gather(aux_hidden_state)[
+                            :full_num_tokens
+                        ]
+                    aux_hidden_states.append(aux_hidden_state)
+                hidden_states, residual, post, comb = layer(
+                    positions, hidden_states, residual, post, comb
                 )
-                if self.is_sequence_parallel:
-                    aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
-                aux_hidden_states.append(aux_hidden_state)
-            hidden_states, residual, post, comb = layer(
-                positions, hidden_states, residual, post, comb
-            )
 
         if not get_pp_group().is_last_rank:
             # PP is gated off for GLM-5.3-Flash (no make_empty_intermediate_tensors),
@@ -1130,10 +1251,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 continue
             if self.use_mega_moe and ".shared_experts." in name:
                 mlp = self.get_submodule(name.partition(".shared_experts.")[0])
-                loaded_params.add(
-                    mlp.experts.load_shared_expert_weight(name, loaded_weight)
-                )
-                continue
+                if mlp.use_mega_moe and mlp.experts.has_fused_shared_experts:
+                    loaded_params.add(
+                        mlp.experts.load_shared_expert_weight(name, loaded_weight)
+                    )
+                    continue
             # Only parse the layer index when FSE is enabled.
             if (
                 "mlp.shared_experts." in name
@@ -1192,6 +1314,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                     name_mapped = name.replace(weight_name, param_name)
                     if is_pp_missing_parameter(name_mapped, self):
                         continue
+                    if self.use_mega_moe:
+                        name_mapped = _expert_param_name(name_mapped, params_dict)
                     param = params_dict[name_mapped]
                     weight_loader = param.weight_loader
                     success = weight_loader(

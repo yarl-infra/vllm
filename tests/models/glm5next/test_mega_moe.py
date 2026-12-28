@@ -8,11 +8,21 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from compressed_tensors.quantization import preset_name_to_scheme
 
+from vllm.model_executor.layers.fused_moe.compressed_tensors_mega_moe import (
+    CompressedTensorsMegaMoEExperts,
+    ct_expert_format,
+)
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+    MEGA_MOE_BF16,
     MEGA_MOE_FP8_BLOCK_SM90,
+    MEGA_MOE_MXFP8,
     MegaMoEActivation,
     check_deep_gemm_mega_moe_supported,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     requant_block_fp8_to_ue8m0,
@@ -392,3 +402,197 @@ def test_bf16_checkpoint_loads_as_is():
     assert torch.equal(experts.w2_weight, w2[LOCAL_EXPERTS])
     assert torch.equal(experts.shared_l1_weight, _interleave(shared13)[0])
     assert torch.equal(experts.shared_l2_weight, shared2)
+
+
+EXPERT_TARGET = r"re:.*\.experts\..*"
+
+
+def _ct_mxfp8_config():
+    scheme = preset_name_to_scheme("MXFP8", [EXPERT_TARGET])
+    return CompressedTensorsConfig(
+        target_scheme_map={
+            EXPERT_TARGET: {
+                "weights": scheme.weights,
+                "input_activations": scheme.input_activations,
+            }
+        },
+        ignore=[r"re:.*\.layers\.4\..*"],
+        quant_format="float-quantized",
+    )
+
+
+@pytest.mark.parametrize(
+    ("layer", "mtp", "ct", "dp", "expected"),
+    [
+        (3, False, True, 2, MEGA_MOE_MXFP8),
+        (4, False, True, 2, MEGA_MOE_BF16),
+        (4, True, True, 2, MEGA_MOE_BF16),
+        (3, False, False, 1, MEGA_MOE_BF16),
+        (3, False, False, 2, MEGA_MOE_BF16),
+        (4, True, False, 2, MEGA_MOE_BF16),
+    ],
+)
+def test_glm_tp_experts(default_vllm_config, monkeypatch, layer, mtp, ct, dp, expected):
+    from transformers import Glm5NextTextConfig
+
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.models.utils import sequence_parallel_chunk_impl
+    from vllm.models.glm5next.common import model as glm_model
+
+    pc = default_vllm_config.parallel_config
+    pc.enable_expert_parallel = True
+    pc.tensor_parallel_size = 4
+    pc.data_parallel_size = dp
+    pc.all2all_backend = "allgather_reducescatter"
+    default_vllm_config.kernel_config.moe_backend = "deep_gemm_mega_moe"
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=4, rank_in_group=0)
+    )
+    ep = SimpleNamespace(
+        device_group=torch.distributed.ProcessGroup(0, 4 * dp), rank_in_group=0
+    )
+    monkeypatch.setattr(parallel_state, "_EP", ep)
+
+    config = Glm5NextTextConfig(
+        mhc=True, scoring_func="sigmoid", topk_method="noaux_tc"
+    )
+    with torch.device("meta"):
+        moe = glm_model.Glm5NextMoE(
+            config,
+            pc,
+            _ct_mxfp8_config() if ct else None,
+            prefix=f"model.layers.{layer}.mlp",
+            is_mtp_layer=mtp,
+        )
+        if dp > 1 and not (ct or mtp):
+            config.mhc = False
+            with pytest.raises(NotImplementedError, match="mHC"):
+                glm_model.Glm5NextMoE(config, pc, None, prefix="model.layers.3.mlp")
+
+    assert moe.experts.weight_format == expected
+    # mHC gets a local shard even during warmup, when no flag is passed.
+    sharded = dp > 1 and not mtp
+    x = torch.arange(7).view(-1, 1)
+    local = x[:2] if sharded else x
+
+    def dispatch(rows):
+        assert torch.equal(rows, x[:2])
+        return rows
+
+    def gather(rows, dim):
+        assert not sharded and dim == 0
+        return torch.nn.functional.pad(x, (0, 0, 0, 1))
+
+    monkeypatch.setattr(
+        glm_model, "sequence_parallel_chunk", sequence_parallel_chunk_impl
+    )
+    monkeypatch.setattr(moe, "_forward_mega_moe", dispatch)
+    monkeypatch.setattr(glm_model, "tensor_model_parallel_all_gather", gather)
+    assert torch.equal(moe(local), local)
+    if not ct:
+        assert moe.experts.has_fused_shared_experts
+        assert moe.shared_experts is None
+        return
+    assert moe.shared_experts.down_proj.weight.shape == (
+        config.hidden_size,
+        config.moe_intermediate_size,
+    )
+
+
+def test_ct_expert_format_resolves_all_projections():
+    config = _ct_mxfp8_config()
+
+    def resolve(layer):
+        return ct_expert_format(
+            config, f"model.layers.{layer}.mlp", NUM_EXPERTS, "shared_experts"
+        )
+
+    assert resolve(3) == MEGA_MOE_MXFP8
+    assert resolve(4) == MEGA_MOE_BF16
+    config.ignore.append("model.layers.3.mlp.experts.3.up_proj")
+    with pytest.raises(ValueError, match="mixed CT schemes"):
+        resolve(3)
+    config.ignore.clear()
+    config.target_scheme_map["Linear"] = config.target_scheme_map[EXPERT_TARGET]
+    with pytest.raises(ValueError, match="BF16 shared experts"):
+        resolve(3)
+
+
+@pytest.mark.parametrize("mode", ["direct", "layerwise"])
+@pytest.mark.parametrize("sm90", [False, True])
+def test_ct_reload_split_scales(monkeypatch, mode, sm90):
+    monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    experts = CompressedTensorsMegaMoEExperts(
+        config,
+        num_experts=NUM_EXPERTS,
+        num_local_experts=2,
+        experts_start_idx=2,
+        top_k=2,
+        hidden_size=HIDDEN,
+        intermediate_size=INTER,
+        weight_format=MEGA_MOE_FP8_BLOCK_SM90 if sm90 else MEGA_MOE_MXFP8,
+        activation=MegaMoEActivation("swiglu", clamp=10.0),
+    )
+    model_config = SimpleNamespace(
+        word_embeddings_untied_by_checkpoint=False, quantization="compressed-tensors"
+    )
+    device = torch.get_default_device()
+    record_metadata_for_reloading(experts)
+    process_weights_after_loading(experts, model_config, device)
+    ptrs = [p.data_ptr() for p in experts.parameters()]
+    for seed in (1, 2):
+        w13, s13, w2, s2 = _checkpoint(seed).values()
+        if not sm90:
+            w13, s13 = requant_block_fp8_to_ue8m0(w13, s13)
+            w2, s2 = requant_block_fp8_to_ue8m0(w2, s2)
+        weights = {"w13_weight": w13, "w2_weight": w2}
+        scales = {"w13_weight_scale": s13, "w2_weight_scale": s2}
+        start_reload(experts)
+        _load_shuffled(experts, scales, seed)
+        _load_shuffled(experts, weights, seed)
+        finish_reload(experts, model_config, device)
+        layout = _sm90_layout if sm90 else _reference_mega_moe_layout
+        expected = layout(*(t[LOCAL_EXPERTS] for t in (w13, s13, w2, s2)))
+        _assert_layout(_routed(experts), expected, sm90)
+        assert [p.data_ptr() for p in experts.parameters()] == ptrs
+
+    start_reload(experts)
+    _load_shuffled(experts, weights, seed)
+    with pytest.raises(ValueError, match="missing"):
+        finish_reload(experts, model_config, device)
+
+
+def test_ct_block_fp8_requires_sm90_and_matching_groups():
+    target = r"re:.*\.experts\..*"
+    scheme = preset_name_to_scheme("FP8_BLOCK", [target])
+    config = CompressedTensorsConfig(
+        target_scheme_map={
+            target: {
+                "weights": scheme.weights,
+                "input_activations": scheme.input_activations,
+            }
+        },
+        ignore=[r"re:.*\.layers\.37\..*"],
+        quant_format="float-quantized",
+    )
+
+    def resolve(layer, enabled=True):
+        return ct_expert_format(
+            config,
+            f"model.layers.{layer}.mlp",
+            NUM_EXPERTS,
+            "shared_experts",
+            sm90_block_fp8=enabled,
+        )
+
+    assert resolve(3) == MEGA_MOE_FP8_BLOCK_SM90
+    assert resolve(37) == MEGA_MOE_BF16
+    with pytest.raises(ValueError):
+        resolve(3, False)
+    scheme.input_activations.group_size = 64
+    with pytest.raises(ValueError):
+        resolve(3)

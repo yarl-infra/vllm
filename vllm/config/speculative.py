@@ -1378,14 +1378,20 @@ class SpeculativeConfig:
     @staticmethod
     def _select_draft_hf_overrides(
         overrides: Mapping[str, Any],
+        *,
+        inherit_quantization: bool = False,
     ) -> dict[str, Any]:
-        """Keep rope-relevant keys, including those nested under VL wrappers."""
+        """Keep draft-relevant keys, including those nested under VL wrappers."""
         selected: dict[str, Any] = {}
         for key, value in overrides.items():
-            if key in _ROPE_HF_OVERRIDE_KEYS:
+            if key in _ROPE_HF_OVERRIDE_KEYS or (
+                inherit_quantization and key == "quantization_config"
+            ):
                 selected[key] = copy.deepcopy(value)
             elif key in _NESTED_HF_CONFIG_KEYS and isinstance(value, Mapping):
-                nested = SpeculativeConfig._select_draft_hf_overrides(value)
+                nested = SpeculativeConfig._select_draft_hf_overrides(
+                    value, inherit_quantization=inherit_quantization
+                )
                 if nested:
                     selected[key] = nested
         return selected
@@ -1418,6 +1424,8 @@ class SpeculativeConfig:
     def compose_draft_hf_overrides(
         target_hf_overrides: HfOverrides | None,
         transformers_mtp_overrides: dict[str, Any] | None = None,
+        *,
+        inherit_quantization: bool = False,
     ) -> Callable[[PreTrainedConfig], PreTrainedConfig]:
         """Build the `hf_overrides` for the draft `ModelConfig`.
 
@@ -1453,7 +1461,7 @@ class SpeculativeConfig:
             )
 
         draft_overrides = SpeculativeConfig._select_draft_hf_overrides(
-            target_hf_overrides
+            target_hf_overrides, inherit_quantization=inherit_quantization
         )
         if not draft_overrides:
             return functools.partial(

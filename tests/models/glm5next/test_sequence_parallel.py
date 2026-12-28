@@ -17,8 +17,10 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor import parameter
 from vllm.model_executor.layers import linear
+from vllm.models.common.ops import sequence_parallel
 from vllm.models.glm5next.common import model as glm_model
 
 HIDDEN, INTERMEDIATE, TP_SIZE = 8, 16, 2
@@ -112,3 +114,21 @@ def test_dense_layer_mlp_follows_the_sequence_parallel_layout(
         _assert_runs_locally_on_shard(layer.mlp)
     else:
         assert layer.mlp.down_proj.tp_size == TP_SIZE
+
+
+@pytest.mark.parametrize("with_mask", [True, False])
+def test_mega_moe_padding_follows_the_local_token_shard(monkeypatch, with_mask):
+    monkeypatch.setattr(
+        sequence_parallel, "get_tensor_model_parallel_world_size", lambda: 4
+    )
+    monkeypatch.setattr(sequence_parallel, "get_tensor_model_parallel_rank", lambda: 3)
+    monkeypatch.setattr(glm_model.envs, "VLLM_MOE_SKIP_PADDING", True)
+    mask = torch.arange(16) >= 10 if with_mask else None
+    ctx = ForwardContext(
+        no_compile_layers={}, attn_metadata={}, slot_mapping={}, is_padding=mask
+    )
+    x = torch.arange(11).view(-1, 1)
+    with override_forward_context(ctx):
+        with glm_model._mega_moe_sp_padding(x):
+            assert ctx.is_padding.tolist() == [False, with_mask, True]
+        assert ctx.is_padding is mask
